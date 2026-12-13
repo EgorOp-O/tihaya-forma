@@ -344,7 +344,8 @@ test('administrative session is signed, bound to its IP and expires on schedule'
     assert.equal(activeSession(db, key, hash, ip, now + 60000), null);
     db.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(now + 120000, hash);
     assert.equal(activeSession(db, key, hash, ip, now), null);
-    assert.deepEqual(changeStatus(db, vault, key, '0123456789abcdef', 'confirmed', 1, { hash, username }, ip), { error: 401 });
+    const missingBooking = randomBytes(8).toString('hex');
+    assert.deepEqual(changeStatus(db, vault, key, missingBooking, 'confirmed', 1, { hash, username }, ip), { error: 401 });
     const second = randomBytes(32).toString('hex');
     const minute = 60000;
     const expiresAt = now + 30 * minute;

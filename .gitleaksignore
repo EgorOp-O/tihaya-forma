@@ -1,2 +1,4 @@
 # Historical fixture: a 16-character fake booking ID passed to changeStatus.
 2e3b6bfc4b1e4d525b2f94f47366a76d32d6446c:test/security.test.js:generic-api-key:117
+# The same synthetic booking ID on the updated call site, before moving to random test IDs.
+35d0359a1fa70e1eeec584862a423e350863d8c5:test/security.test.js:generic-api-key:347
