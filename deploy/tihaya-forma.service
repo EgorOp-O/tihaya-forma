@@ -11,7 +11,7 @@ Group=tihaya-forma
 WorkingDirectory=/opt/tihaya-forma
 EnvironmentFile=/etc/tihaya-forma/production.env
 UnsetEnvironment=NODE_OPTIONS NODE_PATH NODE_TLS_REJECT_UNAUTHORIZED OTP_ENCRYPTION_KEY
-ExecStart=/usr/bin/env APP_MODE=production /usr/local/bin/node /opt/tihaya-forma/src/server.js
+ExecStart=/usr/bin/env APP_MODE=production REQUIRE_ADMIN_CERT=1 /usr/local/bin/node /opt/tihaya-forma/src/server.js
 ExecReload=/usr/bin/kill -s HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
@@ -23,6 +23,8 @@ UMask=0077
 LimitCORE=0
 TasksMax=64
 MemoryMax=512M
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

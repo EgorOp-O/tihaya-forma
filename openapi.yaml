@@ -22,6 +22,7 @@ paths:
                 required: [workshops]
                 properties:
                   workshops: {type: array, items: {$ref: '#/components/schemas/Workshop'}}
+        '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
   /api/bookings:
     post:
@@ -119,6 +120,7 @@ paths:
                   csrf: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
   /api/admin/logout:
     post:
@@ -141,6 +143,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
   /api/admin/bookings:
     get:
@@ -178,6 +181,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
         '422': {$ref: '#/components/responses/Validation'}
+        '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
   /api/admin/bookings/{id}:
     patch:
@@ -226,6 +230,7 @@ paths:
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
+        '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
 components:
   securitySchemes:
@@ -307,7 +312,7 @@ components:
           schema: {type: integer, minimum: 1}
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Busy:
-      description: Хранилище временно занято
+      description: Хранилище временно недоступно
       headers:
         Retry-After:
           schema: {type: integer, minimum: 1}

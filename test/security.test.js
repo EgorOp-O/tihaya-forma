@@ -9,7 +9,7 @@ import { createStorageKey, getOtpKey, provisionAdmin, reserveLoginAttempt } from
 import { loadConfig } from '../src/config.js';
 import { activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
   openDatabase, privateDir, saveSession, transaction } from '../src/db.js';
-import { createBookingLimiter } from '../src/limits.js';
+import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from '../src/limits.js';
 import { bookingKey, seal, sessionKey, unseal } from '../src/secrets.js';
 
 async function temporaryDirectory(t) {
@@ -86,6 +86,30 @@ test('public request rate is bounded across clients and IPv6 addresses share the
   assert.equal(take('2001:db8:20:30::1', now + 600000), 0);
 });
 
+test('active connections are limited per source network and a closed connection restores capacity', () => {
+  const acquire = createConnectionLimiter(2);
+  const first = acquire('2001:db8:20:30::1');
+  const second = acquire('2001:db8:20:30::2');
+  assert.ok(first && second);
+  assert.equal(acquire('2001:db8:20:30::3'), null);
+  assert.ok(acquire('192.0.2.1'));
+  first();
+  assert.ok(acquire('2001:db8:20:30::3'));
+  assert.equal(acquire('2001:db8:20:30::4'), null);
+});
+
+test('separate request budgets keep the admin allowance available when public capacity is used', () => {
+  const publicBudget = createRateLimiter({ interval: 10000, maxTotal: 3, perNetwork: 2 });
+  const adminBudget = createRateLimiter({ interval: 10000, maxTotal: 2, perNetwork: 2 });
+  assert.equal(publicBudget('192.0.2.1', 0), 0);
+  assert.equal(publicBudget('192.0.2.1', 0), 0);
+  assert.equal(publicBudget('192.0.2.1', 0), 10);
+  assert.equal(publicBudget('192.0.2.2', 0), 0);
+  assert.equal(publicBudget('192.0.2.3', 1000), 9);
+  assert.equal(adminBudget('192.0.2.1', 1000), 0);
+  assert.equal(publicBudget('192.0.2.3', 10000), 0);
+});
+
 test('data directory cannot resolve through an alias into the repository', async t => {
   const directory = await temporaryDirectory(t);
   const alias = join(directory, 'project');
@@ -157,7 +181,7 @@ test('login attempts remain limited after the database reopens', async t => {
   }
 });
 
-test('accepted booking limit persists and rejects a new write atomically', async t => {
+test('short and daily booking quotas persist and reject a new write atomically', async t => {
   const config = localConfig(await temporaryDirectory(t));
   const key = getOtpKey(config);
   const now = Date.now();
@@ -169,6 +193,10 @@ test('accepted booking limit persists and rejects a new write atomically', async
         const id = i.toString(16).padStart(16, '0');
         insertBooking(first.db, first.contactsKey, { id, ...fixture });
       }
+      for (let i = 160; i < 999; i++) {
+        const id = i.toString(16).padStart(16, '0');
+        insertBooking(first.db, first.contactsKey, { id, ...fixture, createdAt: now - 3600000 });
+      }
     });
   } finally {
     first.db.close();
@@ -177,8 +205,12 @@ test('accepted booking limit persists and rejects a new write atomically', async
   try {
     const request = { id: 'fe00000000000000', ...fixture };
     assert.equal(insertPublicBooking(second.db, second.contactsKey, request, now + 1000), 599);
-    assert.equal(second.db.prepare('SELECT count(*) AS total FROM bookings').get().total, 160);
+    assert.equal(second.db.prepare('SELECT count(*) AS total FROM bookings').get().total, 999);
     assert.equal(insertPublicBooking(second.db, second.contactsKey, request, now + 600001), 0);
+    const later = { ...request, id: 'fe00000000000001' };
+    assert.equal(insertPublicBooking(second.db, second.contactsKey, later, now + 600002), 82200);
+    assert.equal(second.db.prepare('SELECT count(*) AS total FROM bookings').get().total, 1000);
+    assert.equal(insertPublicBooking(second.db, second.contactsKey, later, now + 23 * 3600000), 0);
   } finally {
     second.db.close();
   }

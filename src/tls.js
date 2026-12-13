@@ -25,5 +25,21 @@ export function loadTls(config, now = Date.now()) {
   const matches = isIP(host) ? leaf.checkIP(host) : leaf.checkHost(host, { subject: 'never', partialWildcards: false });
   if (!matches) throw new Error('TLS-сертификат не соответствует APP_ORIGIN.');
   if (!leaf.checkPrivateKey(createPrivateKey(key))) throw new Error('TLS-ключ не соответствует сертификату.');
-  return { cert, key, minVersion: 'TLSv1.2', ciphers };
+  const options = { cert, key, minVersion: 'TLSv1.2', ciphers };
+  if (config.adminCa) {
+    assertPrivateLocation(config.adminCa);
+    const ca = readFileSync(config.adminCa);
+    if (!new X509Certificate(ca).ca) throw new Error('Для ADMIN_TLS_CA_FILE нужен сертификат центра сертификации.');
+    // The public pages accept visitors without a client certificate. Admin routes check it separately.
+    Object.assign(options, { ca, requestCert: true, rejectUnauthorized: false });
+  }
+  return options;
+}
+
+export function adminClientAllowed(config, socket, now = Date.now()) {
+  if (!config.adminCa) return true;
+  if (!socket.authorized) return false;
+  const cert = socket.getPeerX509Certificate();
+  return Boolean(cert && cert.fingerprint256.replaceAll(':', '') === config.adminCertFingerprint
+    && cert.validFromDate.getTime() <= now && now < cert.validToDate.getTime());
 }

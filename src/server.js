@@ -7,9 +7,9 @@ import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
 import { cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
   reserveLoginAttempt, usernameFormat } from './auth.js';
-import { createBookingLimiter } from './limits.js';
+import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from './limits.js';
 import { sessionKey } from './secrets.js';
-import { loadTls } from './tls.js';
+import { adminClientAllowed, loadTls } from './tls.js';
 import * as views from './views.js';
 
 const config = loadConfig();
@@ -34,8 +34,15 @@ const csp = [
 const proxyHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
 const bookingId = /^[a-f0-9]{16}$/;
 const takeBookingAttempt = createBookingLimiter();
+const takePublicRequest = createRateLimiter({ interval: 10000, maxTotal: 1200, perNetwork: 120 });
+const takeAdminRequest = createRateLimiter({ interval: 10000, maxTotal: 120, perNetwork: 120 });
+const takeConnection = createRateLimiter({ interval: 1000, maxTotal: 120, perNetwork: 24 });
+const takeAdminConnection = createRateLimiter({ interval: 1000, maxTotal: 24, perNetwork: 24 });
+const trackConnection = createConnectionLimiter(24);
+const trackAdminConnection = createConnectionLimiter(24);
 let verifyingPassword = false;
 let nextLoginLimitLog = 0;
+const limitEvents = {};
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -143,6 +150,18 @@ function audit(event, details = {}) {
   console.info(JSON.stringify({ event, at: new Date().toISOString(), ...details }));
 }
 
+function countLimitEvent(event) {
+  limitEvents[event] = (limitEvents[event] ?? 0) + 1;
+}
+
+if (config.production) {
+  setInterval(() => {
+    if (Object.keys(limitEvents).length === 0) return;
+    audit('traffic_limits', { counts: { ...limitEvents } });
+    for (const event of Object.keys(limitEvents)) delete limitEvents[event];
+  }, 60000).unref();
+}
+
 function bookingFields(body) {
   const { workshop, name, email, guests, comment = '', consent } = body;
   if (typeof workshop !== 'string' || !/^[a-z-]{1,40}$/.test(workshop)
@@ -166,10 +185,14 @@ async function publicApi(req, res, path, ip) {
   if (path === '/api/bookings') {
     requireMethod(req, res, 'POST');
     requireFormToken(req, 'booking');
-    enforceQuota(res, takeBookingAttempt(ip));
+    const requestRetry = takeBookingAttempt(ip);
+    if (requestRetry && config.production) countLimitEvent('booking_requests');
+    enforceQuota(res, requestRetry);
     const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent']));
     const id = randomBytes(8).toString('hex');
-    enforceQuota(res, insertPublicBooking(db, contactsKey, { id, ...fields }));
+    const storageRetry = insertPublicBooking(db, contactsKey, { id, ...fields });
+    if (storageRetry && config.production) countLimitEvent('booking_capacity');
+    enforceQuota(res, storageRetry);
     return json(res, 201, { id, status: 'new' });
   }
   throw new RequestError(404, 'Ресурс не найден.');
@@ -268,13 +291,20 @@ async function handle(req, res) {
   const path = index < 0 ? target : target.slice(0, index);
   const api = path.startsWith('/api/');
   try {
-    if (req.headersDistinct.host?.length !== 1 || req.headers.host !== config.origin.host) throw new RequestError(421, 'Адрес сервера не совпадает.');
-    if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(path) || path.startsWith('//')) throw new RequestError(404, 'Ресурс не найден.');
-    const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
     const ip = canonicalIp(req.socket.remoteAddress);
     if (!ip) throw new RequestError(403, 'Доступ запрещён.');
     const adminPath = path === '/admin' || path === '/api/admin' || path.startsWith('/api/admin/');
-    if (adminPath && (ip !== config.adminIp || proxyHeaders.some(name => name in req.headers))) {
+    const allowedAdmin = adminPath && ip === config.adminIp && !proxyHeaders.some(name => name in req.headers)
+      && adminClientAllowed(config, req.socket);
+    if (config.production) {
+      const retryAfter = (allowedAdmin ? takeAdminRequest : takePublicRequest)(ip);
+      if (retryAfter) countLimitEvent(allowedAdmin ? 'admin_requests' : 'public_requests');
+      enforceQuota(res, retryAfter);
+    }
+    if (req.headersDistinct.host?.length !== 1 || req.headers.host !== config.origin.host) throw new RequestError(421, 'Адрес сервера не совпадает.');
+    if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(path) || path.startsWith('//')) throw new RequestError(404, 'Ресурс не найден.');
+    const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
+    if (adminPath && !allowedAdmin) {
       throw new RequestError(404, 'Ресурс не найден.');
     }
     if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
@@ -304,11 +334,13 @@ async function handle(req, res) {
     return html(res, 404, views.notFound());
   } catch (error) {
     if (res.destroyed || res.headersSent) return;
-    const busy = error.code === 'ERR_SQLITE_ERROR' && [5, 6].includes(error.errcode & 0xff);
-    const status = error instanceof RequestError ? error.status : busy ? 503 : 500;
+    const sqliteCode = error.code === 'ERR_SQLITE_ERROR' ? error.errcode & 0xff : 0;
+    const unavailable = [5, 6, 13].includes(sqliteCode);
+    const status = error instanceof RequestError ? error.status : unavailable ? 503 : 500;
     if (status === 500) console.error(`Ошибка обработки запроса: ${error.code ?? error.name}`);
-    if (busy) res.setHeader('Retry-After', '1');
-    const message = error instanceof RequestError ? error.message : busy ? 'Хранилище занято. Попробуйте ещё раз.' : 'Внутренняя ошибка сервера.';
+    if (sqliteCode === 13 && config.production) countLimitEvent('storage_full');
+    if (unavailable) res.setHeader('Retry-After', sqliteCode === 13 ? '60' : '1');
+    const message = error instanceof RequestError ? error.message : unavailable ? 'Хранилище временно недоступно. Попробуйте позже.' : 'Внутренняя ошибка сервера.';
     if (!req.complete) res.setHeader('Connection', 'close');
     if (api) return json(res, status, { error: message });
     if (status === 404) return html(res, status, views.notFound());
@@ -324,6 +356,24 @@ server.maxRequestsPerSocket = 100;
 server.maxConnections = 256;
 server.setTimeout(15000, socket => socket.destroy());
 server.on('checkContinue', (_req, res) => res.writeHead(417, { Connection: 'close' }).end());
+if (config.production) {
+  server.on('connection', socket => {
+    const ip = canonicalIp(socket.remoteAddress);
+    const adminPeer = ip === config.adminIp;
+    if (!ip || (adminPeer ? takeAdminConnection : takeConnection)(ip)) {
+      countLimitEvent('connection_rate');
+      socket.destroy();
+      return;
+    }
+    const release = (adminPeer ? trackAdminConnection : trackConnection)(ip);
+    if (release) socket.once('close', release);
+    else {
+      countLimitEvent('concurrent_connections');
+      socket.destroy();
+    }
+  });
+  server.on('drop', () => countLimitEvent('server_connections'));
+}
 if (config.production && process.platform !== 'win32') {
   process.on('SIGHUP', () => {
     try {

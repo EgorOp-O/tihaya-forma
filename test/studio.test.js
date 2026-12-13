@@ -37,6 +37,8 @@ test('admin IP is an exact canonical address and production rejects unsafe confi
   assert.throws(() => loadConfig({ ...production, ADMIN_IP: '::ffff:127.0.0.1' }));
   const config = loadConfig({ ...production, ADMIN_IP: '203.0.113.2' });
   assert.equal(config.adminIp, '203.0.113.2');
+  assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2', REQUIRE_ADMIN_CERT: '1' }), /ADMIN_TLS_CA_FILE/);
+  assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2', ADMIN_TLS_CERT_SHA256: 'bad' }), /ADMIN_TLS_CERT_SHA256/);
   assert.throws(() => requireUnprivileged(config, 0), /непривилегированной/);
   assert.doesNotThrow(() => requireUnprivileged(config, 1000));
   assert.doesNotThrow(() => requireUnprivileged(loadConfig({}), 0));

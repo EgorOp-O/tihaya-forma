@@ -70,6 +70,14 @@ export function loadConfig(env = process.env) {
   }
   const dataDir = resolve(env.APP_DATA_DIR || join(root, 'TihayaForma', mode));
   assertPrivateLocation(dataDir);
+  const adminCa = production ? env.ADMIN_TLS_CA_FILE : null;
+  const adminCertFingerprint = production ? env.ADMIN_TLS_CERT_SHA256?.toUpperCase() : null;
+  if (production && (env.REQUIRE_ADMIN_CERT === '1' || adminCa || adminCertFingerprint)) {
+    if (!adminCa || !isAbsolute(adminCa) || !/^[A-F0-9]{64}$/.test(adminCertFingerprint ?? '')) {
+      throw new Error('Для клиентского TLS админки нужны абсолютный ADMIN_TLS_CA_FILE и ADMIN_TLS_CERT_SHA256 (64 hex-символа).');
+    }
+    assertPrivateLocation(adminCa);
+  }
   if (production) {
     if (!env.TLS_CERT_FILE || !env.TLS_KEY_FILE) {
       throw new Error('Для production нужны TLS_CERT_FILE и TLS_KEY_FILE.');
@@ -83,7 +91,7 @@ export function loadConfig(env = process.env) {
       throw new Error('Укажите OTP_ENCRYPTION_KEY_FILE или OTP_ENCRYPTION_KEY (64 hex-символа).');
     }
   }
-  return Object.freeze({ production, origin, adminIp, bind, dataDir,
+  return Object.freeze({ production, origin, adminIp, adminCa, adminCertFingerprint, bind, dataDir,
     port: Number(origin.port || (production ? 443 : 80)),
     tlsCert: env.TLS_CERT_FILE, tlsKey: env.TLS_KEY_FILE,
     otpKeyFile: production ? env.OTP_ENCRYPTION_KEY_FILE : null,

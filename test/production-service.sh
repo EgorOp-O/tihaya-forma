@@ -24,14 +24,30 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -set_serial 1 \
 sudo install -m 0600 -o tihaya-forma -g tihaya-forma "$fixtures/privkey.pem" /etc/tihaya-forma/tls/privkey.pem
 sudo install -m 0644 "$fixtures/original.pem" /etc/tihaya-forma/tls/fullchain.pem
 
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=CI admin CA' \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -keyout "$fixtures/admin-ca.key" -out "$fixtures/admin-ca.pem" 2>/dev/null
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' > "$fixtures/client.cnf"
+for client in allowed other; do
+  openssl req -new -newkey rsa:2048 -nodes -subj "/CN=CI $client" \
+    -keyout "$fixtures/$client.key" -out "$fixtures/$client.csr" 2>/dev/null
+  openssl x509 -req -days 1 -in "$fixtures/$client.csr" -CA "$fixtures/admin-ca.pem" \
+    -CAkey "$fixtures/admin-ca.key" -CAcreateserial -extfile "$fixtures/client.cnf" \
+    -out "$fixtures/$client.pem" 2>/dev/null
+done
+sudo install -m 0644 "$fixtures/admin-ca.pem" /etc/tihaya-forma/tls/admin-ca.pem
+fingerprint="$(openssl x509 -in "$fixtures/allowed.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
+sudo ip address add 192.0.2.2/32 dev lo
 sed -e 's|^APP_ORIGIN=.*|APP_ORIGIN=https://127.0.0.1:8443|' \
-  -e 's|^APP_BIND=.*|APP_BIND=127.0.0.1|' deploy/production.env.example > "$fixtures/production.env"
+  -e 's|^APP_BIND=.*|APP_BIND=127.0.0.1|' -e 's|^ADMIN_IP=.*|ADMIN_IP=192.0.2.2|' \
+  -e "s|^ADMIN_TLS_CERT_SHA256=.*|ADMIN_TLS_CERT_SHA256=$fingerprint|" \
+  deploy/production.env.example > "$fixtures/production.env"
 sudo install -m 0640 -o root -g tihaya-forma "$fixtures/production.env" /etc/tihaya-forma/production.env
 sudo -u tihaya-forma "$node_bin" --env-file=/etc/tihaya-forma/production.env /opt/tihaya-forma/src/manage.js key:create
 
 sudo install -m 0644 deploy/tihaya-forma.service /etc/systemd/system/tihaya-forma.service
 sudo install -d -m 0755 /etc/systemd/system/tihaya-forma.service.d
-printf '[Service]\nExecStart=\nExecStart=/usr/bin/env APP_MODE=production %s /opt/tihaya-forma/src/server.js\n' "$node_bin" \
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/env APP_MODE=production REQUIRE_ADMIN_CERT=1 %s /opt/tihaya-forma/src/server.js\n' "$node_bin" \
   | sudo tee /etc/systemd/system/tihaya-forma.service.d/runtime.conf >/dev/null
 sudo systemd-analyze verify /etc/systemd/system/tihaya-forma.service
 sudo systemctl daemon-reload
@@ -40,9 +56,14 @@ sudo systemctl start tihaya-forma.service
 origin=https://127.0.0.1:8443
 curl --silent --show-error --fail --retry 8 --retry-connrefused --retry-delay 1 --max-time 5 \
   --cacert "$fixtures/original.pem" "$origin/api/workshops" >/dev/null
-blocked="$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
-  --cacert "$fixtures/original.pem" "$origin/admin")"
-test "$blocked" = 404
+admin_response() {
+  curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
+    --cacert "$fixtures/original.pem" "$@" "$origin/admin"
+}
+test "$(admin_response --cert "$fixtures/allowed.pem" --key "$fixtures/allowed.key")" = 404
+test "$(admin_response --interface 192.0.2.2)" = 404
+test "$(admin_response --interface 192.0.2.2 --cert "$fixtures/other.pem" --key "$fixtures/other.key")" = 404
+test "$(admin_response --interface 192.0.2.2 --cert "$fixtures/allowed.pem" --key "$fixtures/allowed.key")" = 200
 
 pid="$(systemctl show -p MainPID --value tihaya-forma.service)"
 sudo awk '/^Uid:/ { user = $2 } /^NoNewPrivs:/ { locked = $2 } END { exit !(user > 0 && locked == 1) }' "/proc/$pid/status"
@@ -76,4 +97,4 @@ sudo systemctl reload tihaya-forma.service
 wait_for_event tls_certificate_reload_failed
 curl --silent --show-error --fail --max-time 5 --cacert "$fixtures/renewed.pem" "$origin/" >/dev/null
 test "$(systemctl show -p MainPID --value tihaya-forma.service)" = "$pid"
-printf 'Verified non-root service, private writable state, read-only code and credentials, IP gate, and certificate reload.\n'
+printf 'Verified unprivileged service, privileged file isolation, IP and TLS client certificate gates, and certificate reload.\n'

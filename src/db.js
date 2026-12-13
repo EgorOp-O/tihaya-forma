@@ -257,12 +257,17 @@ export function insertBooking(db, key, { id, workshop, name, email, guests, comm
 }
 
 export function insertPublicBooking(db, key, booking, now = Date.now()) {
-  const interval = 10 * 60 * 1000;
-  const maxBookings = 160;
   return transaction(db, () => {
-    const oldest = db.prepare(`SELECT created_at FROM bookings WHERE created_at > ?
-      ORDER BY created_at DESC LIMIT 1 OFFSET ?`).get(now - interval, maxBookings - 1);
-    if (oldest) return Math.ceil((oldest.created_at + interval - now) / 1000);
+    const readBudget = db.prepare(`SELECT created_at FROM bookings WHERE created_at > ?
+      ORDER BY created_at DESC LIMIT 1 OFFSET ?`);
+    const shortWindow = 10 * 60 * 1000;
+    const dailyWindow = 24 * 60 * 60 * 1000;
+    const short = readBudget.get(now - shortWindow, 159);
+    const daily = readBudget.get(now - dailyWindow, 999);
+    if (short || daily) {
+      const until = Math.max(short ? short.created_at + shortWindow : 0, daily ? daily.created_at + dailyWindow : 0);
+      return Math.ceil((until - now) / 1000);
+    }
     if (!insertBooking(db, key, { ...booking, createdAt: now })) throw new Error('Booking identifier already exists');
     return 0;
   });
