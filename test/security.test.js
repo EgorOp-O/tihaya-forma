@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createStorageKey, getOtpKey, provisionAdmin, reserveLoginAttempt } from '../src/auth.js';
+import { Secret, TOTP } from 'otpauth';
+import { createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt } from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
 import { activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
   openDatabase, privateDir, saveSession, transaction } from '../src/db.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from '../src/limits.js';
-import { bookingKey, seal, sessionKey, unseal } from '../src/secrets.js';
+import { adminLookup, bookingKey, seal, sessionKey, unseal } from '../src/secrets.js';
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-security-'));
@@ -32,7 +33,8 @@ test('a verified backup restores encrypted bookings and history without carrying
   const username = 'backup-fixture';
   const id = '1234567890abcdef';
   const email = 'backup-fixture@example.invalid';
-  const login = { hash: 'fixture-session-hash', username, ip: '127.0.0.1', expiresAt: Date.now() + 1800000 };
+  const login = { hash: 'fixture-session-hash', username: adminLookup(master, username),
+    ip: '127.0.0.1', expiresAt: Date.now() + 1800000 };
   try {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0');
     await provisionAdmin(db, master, username, false);
@@ -44,7 +46,9 @@ test('a verified backup restores encrypted bookings and history without carrying
     await assert.rejects(createBackup(config.dataDir, randomBytes(32), backups), /не соответствует базе/);
     assert.deepEqual(await readdir(backups), []);
     const file = await createBackup(config.dataDir, master, backups);
-    assert.equal((await readFile(file)).includes(Buffer.from(email)), false);
+    const bytes = await readFile(file);
+    assert.equal(bytes.includes(Buffer.from(email)), false);
+    assert.equal(bytes.includes(Buffer.from(username)), false);
     assert.ok(activeSession(db, signingKey, login.hash, login.ip));
     const restored = openDatabase(dirname(file), master);
     try {
@@ -53,6 +57,7 @@ test('a verified backup restores encrypted bookings and history without carrying
       assert.equal(bookings[0].email, email);
       assert.equal(bookings[0].version, 2);
       assert.equal(restored.db.prepare('SELECT to_status FROM booking_history WHERE booking_id = ?').get(id).to_status, 'confirmed');
+      assert.equal(readAdminName(restored.db, master, login.username), username);
       assert.equal(activeSession(restored.db, signingKey, login.hash, login.ip), null);
       assert.deepEqual(await readdir(dirname(file)), ['studio.sqlite']);
     } finally {
@@ -160,6 +165,15 @@ test('opening a local database with a missing key requires recovery and never su
   await rename(backup, path);
   const reopened = openDatabase(config.dataDir, getOtpKey(config));
   reopened.db.close();
+  if (process.platform === 'win32') {
+    const original = await readFile(path);
+    assert.equal(original.subarray(0, 14).toString(), 'forma-dpapi-v1');
+    assert.equal(original.includes(key), false);
+    await writeFile(path, key);
+    assert.deepEqual(getOtpKey(config), key);
+    assert.match((await readFile(path)).subarray(0, 15).toString(), /^forma-dpapi-v1\n$/);
+    assert.deepEqual(getOtpKey(config), key);
+  }
 });
 
 test('login attempts remain limited after the database reopens', async t => {
@@ -222,8 +236,8 @@ test('administrative session is signed, bound to its IP and expires on schedule'
   const key = sessionKey(rootKey);
   const { db } = openDatabase(config.dataDir, rootKey);
   try {
-    const username = 'session-fixture';
-    await provisionAdmin(db, rootKey, username, false);
+    await provisionAdmin(db, rootKey, 'session-fixture', false);
+    const username = adminLookup(rootKey, 'session-fixture');
     const hash = randomBytes(32).toString('hex');
     const ip = '192.0.2.1';
     const now = Date.now();
@@ -254,18 +268,24 @@ test('administrative session is signed, bound to its IP and expires on schedule'
   }
 });
 
-test('migration preserves bookings and audit history while removing plaintext contacts', async t => {
+test('migration preserves bookings, history and login while removing plaintext contacts and administrator names', async t => {
   const config = localConfig(await temporaryDirectory(t));
   const key = getOtpKey(config);
   const path = join(config.dataDir, 'studio.sqlite');
   const id = '1023456789abcdef';
   const contacts = { name: 'Пользователь проверки', email: 'legacy-check@example.com', comment: 'Замечание для проверки' };
+  const username = 'audit-admin';
+  const ref = adminLookup(key, username);
   const { db: legacy } = openDatabase(config.dataDir, key);
+  let credentials;
   try {
-    await provisionAdmin(legacy, key, 'audit-admin', false);
+    credentials = await provisionAdmin(legacy, key, username, false);
+    const { password_salt, password_hash } = legacy.prepare('SELECT password_salt, password_hash FROM admins WHERE username = ?').get(ref);
     legacy.exec(`
       PRAGMA secure_delete = OFF;
       DELETE FROM key_verifier;
+      DELETE FROM admins;
+      ALTER TABLE admins DROP COLUMN identity_ciphertext;
       ALTER TABLE sessions DROP COLUMN idle_until;
       ALTER TABLE sessions DROP COLUMN integrity_tag;
       ALTER TABLE bookings DROP COLUMN contact_ciphertext;
@@ -273,11 +293,13 @@ test('migration preserves bookings and audit history while removing plaintext co
       ALTER TABLE bookings ADD COLUMN email TEXT NOT NULL DEFAULT '';
       ALTER TABLE bookings ADD COLUMN comment TEXT NOT NULL DEFAULT '';
     `);
-    legacy.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)').run('legacy-session', 'audit-admin', '192.0.2.1', Date.now() + 60000);
+    legacy.prepare('INSERT INTO admins (username, password_salt, password_hash, otp_ciphertext) VALUES (?, ?, ?, ?)')
+      .run(username, password_salt, password_hash, seal(credentials.otpSecret, username, key));
+    legacy.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)').run('legacy-session', username, '192.0.2.1', Date.now() + 60000);
     legacy.prepare(`INSERT INTO bookings (id, workshop, guests, status, version, created_at, name, email, comment)
       VALUES (?, 'wheel', 1, 'confirmed', 2, 1000, ?, ?, ?)`).run(id, contacts.name, contacts.email, contacts.comment);
     legacy.prepare(`INSERT INTO booking_history (booking_id, username, from_status, to_status, changed_at)
-      VALUES (?, 'audit-admin', 'new', 'confirmed', 1000)`).run(id);
+      VALUES (?, ?, 'new', 'confirmed', 1000)`).run(id, username);
   } finally {
     legacy.close();
   }
@@ -288,14 +310,19 @@ test('migration preserves bookings and audit history while removing plaintext co
   try {
     const [booking] = listBookings(db, contactsKey, 'confirmed', 1).bookings;
     assert.deepEqual(booking, { id, workshop: 'Гончарный круг', guests: 1, status: 'confirmed', version: 2, createdAt: 1000, ...contacts });
-    assert.equal(db.prepare('SELECT to_status FROM booking_history WHERE booking_id = ?').get(id).to_status, 'confirmed');
+    const audit = db.prepare('SELECT username, to_status FROM booking_history WHERE booking_id = ?').get(id);
+    assert.equal(audit.to_status, 'confirmed');
+    assert.equal(audit.username, ref);
+    assert.equal(readAdminName(db, key, ref), username);
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(db.prepare('PRAGMA table_info(bookings)').all().some(column => column.name === 'email'), false);
     assert.equal(db.prepare('SELECT count(*) AS total FROM sessions').get().total, 0);
+    const code = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) }).generate();
+    assert.ok(await login(db, key, sessionKey(key), '127.0.0.1', { username, password: credentials.password, code }));
   } finally {
     db.close();
   }
   assert.throws(() => openDatabase(config.dataDir, randomBytes(32)), /Ключ шифрования не соответствует базе/);
   const bytes = await readFile(path);
-  for (const value of Object.values(contacts)) assert.equal(bytes.includes(Buffer.from(value)), false);
+  for (const value of [...Object.values(contacts), username]) assert.equal(bytes.includes(Buffer.from(value)), false);
 });

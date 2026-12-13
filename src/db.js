@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
-import { bookingKey, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
+import { adminIdentityKey, adminLookup, bookingKey, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
 
 const workshops = [
   ['wheel', 'Гончарный круг', 'Почувствуйте ритм круга и сделайте свою первую чашу или пиалу.', 120, 75],
@@ -112,7 +112,8 @@ export function openDatabase(dataDir, masterKey, { server = false } = {}) {
         CREATE INDEX IF NOT EXISTS bookings_status ON bookings(status, created_at DESC, id DESC);
         CREATE TABLE IF NOT EXISTS admins (
           username TEXT PRIMARY KEY, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
-          otp_ciphertext TEXT NOT NULL, last_step INTEGER NOT NULL DEFAULT -1
+          otp_ciphertext TEXT NOT NULL, last_step INTEGER NOT NULL DEFAULT -1,
+          identity_ciphertext TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS sessions (
           token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES admins(username),
@@ -134,6 +135,7 @@ export function openDatabase(dataDir, masterKey, { server = false } = {}) {
       `);
       verifyStorageKey(db, masterKey, contactsKey);
       migrateContacts(db, contactsKey);
+      migrateAdminIdentities(db, masterKey);
       const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all().map(column => column.name);
       if (!sessionColumns.includes('integrity_tag')) {
         db.exec("DELETE FROM sessions; ALTER TABLE sessions ADD COLUMN integrity_tag BLOB NOT NULL DEFAULT X''");
@@ -214,6 +216,25 @@ function verifyStorageKey(db, masterKey, contactsKey, { initialize = true } = {}
     throw new Error('Ключ шифрования не соответствует базе. Восстановите исходный ключ из отдельного хранилища.');
   }
   if (!verifier) db.prepare('INSERT INTO key_verifier VALUES (1, ?)').run(seal('ready', verifierContext, contactsKey));
+}
+
+function migrateAdminIdentities(db, key) {
+  if (db.prepare('PRAGMA table_info(admins)').all().some(column => column.name === 'identity_ciphertext')) return;
+  db.exec("ALTER TABLE admins ADD COLUMN identity_ciphertext TEXT NOT NULL DEFAULT ''; DELETE FROM sessions;");
+  const legacy = db.prepare('SELECT username, password_salt, password_hash, otp_ciphertext, last_step FROM admins').all();
+  const insert = db.prepare(`INSERT INTO admins
+    (username, password_salt, password_hash, otp_ciphertext, last_step, identity_ciphertext) VALUES (?, ?, ?, ?, ?, ?)`);
+  const moveHistory = db.prepare('UPDATE booking_history SET username = ? WHERE username = ?');
+  const removeLegacy = db.prepare('DELETE FROM admins WHERE username = ?');
+  const identityKey = adminIdentityKey(key);
+  for (const row of legacy) {
+    const ref = adminLookup(key, row.username);
+    const otp = unseal(row.otp_ciphertext, row.username, key);
+    insert.run(ref, row.password_salt, row.password_hash, seal(otp, ref, key), row.last_step,
+      seal(row.username, ref, identityKey));
+    moveHistory.run(ref, row.username);
+    removeLegacy.run(row.username);
+  }
 }
 
 const contactContext = id => `booking:${id}`;

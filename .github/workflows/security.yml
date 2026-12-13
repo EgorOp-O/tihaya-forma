@@ -17,6 +17,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Reject private files in the release tree
+        shell: bash
+        run: |
+          shopt -s nocasematch
+          git ls-files -z | while IFS= read -r -d '' path; do
+            case "$path" in
+              .env.example|deploy/production.env.example) ;;
+              *.env|*.env.*|*.key|*.pem|*.cred|*.csr|*.srl|*.der|*.jks|*.keystore|*.p12|*.pfx|*.sqlite*|*.db|*.db-*|*.bak|*.log|*/node_modules/*|node_modules/*|*/backups/*|backups/*|*/secrets/*|secrets/*|*/credentials/*|credentials/*)
+                printf 'Private file tracked by Git: %s\n' "$path" >&2
+                exit 1
+                ;;
+            esac
+          done
       - name: Scan Git history with Gitleaks
         shell: bash
         run: |

@@ -10,8 +10,10 @@ User=tihaya-forma
 Group=tihaya-forma
 WorkingDirectory=/opt/tihaya-forma
 EnvironmentFile=/etc/tihaya-forma/production.env
-UnsetEnvironment=NODE_OPTIONS NODE_PATH NODE_TLS_REJECT_UNAUTHORIZED OTP_ENCRYPTION_KEY
-ExecStart=/usr/bin/env APP_MODE=production REQUIRE_ADMIN_CERT=1 /usr/local/bin/node /opt/tihaya-forma/src/server.js
+UnsetEnvironment=NODE_OPTIONS NODE_PATH NODE_TLS_REJECT_UNAUTHORIZED OTP_ENCRYPTION_KEY OTP_ENCRYPTION_KEY_FILE TLS_KEY_FILE
+LoadCredentialEncrypted=storage.key:/etc/tihaya-forma/credentials/storage.key.cred
+LoadCredentialEncrypted=tls.key:/etc/tihaya-forma/credentials/tls.key.cred
+ExecStart=/usr/bin/env APP_MODE=production REQUIRE_ADMIN_CERT=1 REQUIRE_PROTECTED_CREDENTIALS=1 /usr/local/bin/node /opt/tihaya-forma/src/server.js
 ExecReload=/usr/bin/kill -s HUP $MAINPID
 Restart=on-failure
 RestartSec=3s

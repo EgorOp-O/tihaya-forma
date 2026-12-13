@@ -1,12 +1,13 @@
-import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { Secret, TOTP } from 'otpauth';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
 import { activeSession, privateDir, privateFile, saveSession, transaction } from './db.js';
-import { seal, unseal } from './secrets.js';
+import { adminIdentityKey, adminLookup, seal, unseal } from './secrets.js';
+import { windowsProtect } from './windows-secrets.js';
 
 const scryptAsync = promisify(scrypt);
 const sessionSeconds = 30 * 60;
@@ -15,6 +16,7 @@ const dummySalt = randomBytes(16).toString('hex');
 const dummyHash = randomBytes(32);
 const loginWindow = 10 * 60 * 1000;
 const maxAttempts = 6;
+const dpapiHeader = Buffer.from('forma-dpapi-v1\n');
 export const usernameFormat = /^[a-z0-9][a-z0-9_-]{2,31}$/;
 
 function validateStoragePath(config) {
@@ -27,6 +29,7 @@ function validateStoragePath(config) {
 }
 
 export function createStorageKey(config) {
+  if (config.protectedCredentials) throw new Error('Создайте зашифрованный ключ через systemd-creds.');
   if (!config.production || !config.otpKeyFile) throw new Error('Укажите APP_MODE=production и OTP_ENCRYPTION_KEY_FILE.');
   validateStoragePath(config);
   if (existsSync(join(config.dataDir, 'studio.sqlite'))) {
@@ -51,6 +54,31 @@ function needsExistingKey(dataDir) {
   }
 }
 
+function encodeLocalKey(key) {
+  if (process.platform !== 'win32') return key;
+  return Buffer.concat([dpapiHeader, windowsProtect(key, 'protect')]);
+}
+
+function readLocalKey(path) {
+  const stored = readFileSync(path);
+  if (process.platform === 'win32') {
+    if (stored.subarray(0, dpapiHeader.length).equals(dpapiHeader)) {
+      return windowsProtect(stored.subarray(dpapiHeader.length), 'unprotect');
+    }
+    if (stored.length === 32) {
+      const replacement = path + '.' + randomUUID();
+      try {
+        writeFileSync(replacement, encodeLocalKey(stored), { flag: 'wx', mode: 0o600 });
+        privateFile(replacement);
+        renameSync(replacement, path);
+      } finally {
+        rmSync(replacement, { force: true });
+      }
+    }
+  }
+  return stored;
+}
+
 export function getOtpKey(config) {
   if (config.otpKey) return config.otpKey;
   if (config.production) {
@@ -65,11 +93,16 @@ export function getOtpKey(config) {
   const path = join(config.dataDir, 'otp.key');
   if (!existsSync(path)) {
     if (needsExistingKey(config.dataDir)) throw new Error('Восстановите исходный otp.key для существующей базы.');
-    try { writeFileSync(path, randomBytes(32), { flag: 'wx', mode: 0o600 }); }
+    const key = randomBytes(32);
+    try {
+      writeFileSync(path, encodeLocalKey(key), { flag: 'wx', mode: 0o600 });
+      privateFile(path);
+      return key;
+    }
     catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
   privateFile(path);
-  const key = readFileSync(path);
+  const key = readLocalKey(path);
   if (key.length !== 32) throw new Error('Повреждён локальный ключ шифрования.');
   return key;
 }
@@ -79,21 +112,23 @@ function derivePassword(password, salt) {
 }
 
 export async function provisionAdmin(db, key, username, reset) {
+  const ref = adminLookup(key, username);
   const password = randomBytes(24).toString('base64url');
   const salt = randomBytes(16).toString('hex');
   const hash = (await derivePassword(password, salt)).toString('hex');
   const otp = new TOTP({ issuer: 'Тихая форма', label: username, secret: new Secret({ size: 20 }) });
-  const ciphertext = seal(otp.secret.base32, username, key);
+  const ciphertext = seal(otp.secret.base32, ref, key);
   transaction(db, () => {
     if (!reset) {
-      const { changes } = db.prepare('INSERT OR IGNORE INTO admins (username, password_salt, password_hash, otp_ciphertext) VALUES (?, ?, ?, ?)')
-        .run(username, salt, hash, ciphertext);
+      const { changes } = db.prepare(`INSERT OR IGNORE INTO admins
+        (username, password_salt, password_hash, otp_ciphertext, identity_ciphertext) VALUES (?, ?, ?, ?, ?)`)
+        .run(ref, salt, hash, ciphertext, seal(username, ref, adminIdentityKey(key)));
       if (!changes) throw new Error('Такой администратор уже существует.');
     } else {
       const { changes } = db.prepare('UPDATE admins SET password_salt = ?, password_hash = ?, otp_ciphertext = ?, last_step = -1 WHERE username = ?')
-        .run(salt, hash, ciphertext, username);
+        .run(salt, hash, ciphertext, ref);
       if (!changes) throw new Error('Администратор не найден.');
-      db.prepare('DELETE FROM sessions WHERE username = ?').run(username);
+      db.prepare('DELETE FROM sessions WHERE username = ?').run(ref);
       db.exec('DELETE FROM login_attempts');
     }
   });
@@ -117,25 +152,31 @@ export function reserveLoginAttempt(db, now = Date.now()) {
 }
 
 export async function login(db, otpKey, sessionKey, ip, { username, password, code }) {
-  const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(username);
+  const ref = adminLookup(otpKey, username);
+  const admin = db.prepare('SELECT password_salt, password_hash, otp_ciphertext FROM admins WHERE username = ?').get(ref);
   const candidate = await derivePassword(password, admin?.password_salt ?? dummySalt);
   const expected = admin ? Buffer.from(admin.password_hash, 'hex') : dummyHash;
   if (expected.length !== candidate.length || !timingSafeEqual(candidate, expected) || !admin) return null;
-  const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, username, otpKey)) });
+  const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, ref, otpKey)) });
   const timestamp = Date.now();
   const delta = otp.validate({ token: code, window: 1, timestamp });
   if (delta === null) return null;
   const step = Math.floor(timestamp / (otp.period * 1000)) + delta;
   return transaction(db, () => {
     const consumed = db.prepare('UPDATE admins SET last_step = ? WHERE username = ? AND last_step < ? AND password_hash = ?')
-      .run(step, username, step, admin.password_hash).changes;
+      .run(step, ref, step, admin.password_hash).changes;
     if (!consumed) return null;
     const token = randomBytes(32).toString('base64url');
-    db.prepare('DELETE FROM sessions WHERE idle_until <= ? OR username = ?').run(timestamp, username);
-    saveSession(db, sessionKey, { hash: hashToken(token), username, ip, expiresAt: timestamp + sessionSeconds * 1000 });
+    db.prepare('DELETE FROM sessions WHERE idle_until <= ? OR username = ?').run(timestamp, ref);
+    saveSession(db, sessionKey, { hash: hashToken(token), username: ref, ip, expiresAt: timestamp + sessionSeconds * 1000 });
     db.exec('DELETE FROM login_attempts');
     return token;
   });
+}
+
+export function readAdminName(db, key, ref) {
+  const record = db.prepare('SELECT identity_ciphertext FROM admins WHERE username = ?').get(ref);
+  return unseal(record.identity_ciphertext, ref, adminIdentityKey(key));
 }
 
 export function cookie(config, token) {

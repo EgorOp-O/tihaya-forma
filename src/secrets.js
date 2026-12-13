@@ -8,6 +8,15 @@ export function sessionKey(masterKey) {
   return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:admin-session:v1', 32));
 }
 
+export function adminLookup(masterKey, username) {
+  const key = Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:admin-lookup:v1', 32));
+  return createHmac('sha256', key).update(username).digest('hex');
+}
+
+export function adminIdentityKey(masterKey) {
+  return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:admin-name:v1', 32));
+}
+
 export function sessionTag(key, { hash, username, ip, expiresAt, idleUntil }) {
   return createHmac('sha256', key).update(JSON.stringify([hash, username, ip, expiresAt, idleUntil])).digest();
 }

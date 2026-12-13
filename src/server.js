@@ -6,7 +6,7 @@ import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
 import { cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
-  reserveLoginAttempt, usernameFormat } from './auth.js';
+  readAdminName, reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from './limits.js';
 import { sessionKey } from './secrets.js';
 import { adminClientAllowed, loadTls } from './tls.js';
@@ -234,7 +234,8 @@ async function adminApi(req, res, path, query, ip) {
   if (!session) throw new RequestError(401, 'Войдите в панель администратора.');
   if (path === '/api/admin/session') {
     requireMethod(req, res, 'GET');
-    return json(res, 200, { username: session.username, csrf: session.csrf, remainingMs: Math.max(0, session.idleUntil - Date.now()) });
+    return json(res, 200, { username: readAdminName(db, otpKey, session.username), csrf: session.csrf,
+      remainingMs: Math.max(0, session.idleUntil - Date.now()) });
   }
   if (path === '/api/admin/logout') {
     requireMethod(req, res, 'POST');
@@ -265,7 +266,7 @@ async function adminApi(req, res, path, query, ip) {
     if (result.error === 401) throw new RequestError(401, 'Войдите в панель администратора.');
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
-    audit('admin_booking_status_changed', { actor: session.username, bookingId: result.id, status: result.status, version: result.version });
+    audit('admin_booking_status_changed', { actorRef: session.username, bookingId: result.id, status: result.status, version: result.version });
     return json(res, 200, result);
   }
   throw new RequestError(404, 'Ресурс не найден.');

@@ -16,13 +16,14 @@ sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nol
 sudo install -d -m 0755 /opt/tihaya-forma
 sudo cp -R src public package.json node_modules /opt/tihaya-forma/
 sudo install -d -m 0750 -o root -g tihaya-forma /etc/tihaya-forma /etc/tihaya-forma/tls
-sudo install -d -m 0700 -o tihaya-forma -g tihaya-forma /etc/tihaya-forma/secrets
+sudo install -d -m 0700 /etc/tihaya-forma/credentials
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -set_serial 1 \
   -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' \
   -keyout "$fixtures/privkey.pem" -out "$fixtures/original.pem" 2>/dev/null
-sudo install -m 0600 -o tihaya-forma -g tihaya-forma "$fixtures/privkey.pem" /etc/tihaya-forma/tls/privkey.pem
 sudo install -m 0644 "$fixtures/original.pem" /etc/tihaya-forma/tls/fullchain.pem
+sudo systemd-creds encrypt --with-key=host --name=tls.key "$fixtures/privkey.pem" /etc/tihaya-forma/credentials/tls.key.cred
+openssl rand -hex 32 | sudo systemd-creds encrypt --with-key=host --name=storage.key - /etc/tihaya-forma/credentials/storage.key.cred
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=CI admin CA' \
   -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
@@ -43,11 +44,10 @@ sed -e 's|^APP_ORIGIN=.*|APP_ORIGIN=https://127.0.0.1:8443|' \
   -e "s|^ADMIN_TLS_CERT_SHA256=.*|ADMIN_TLS_CERT_SHA256=$fingerprint|" \
   deploy/production.env.example > "$fixtures/production.env"
 sudo install -m 0640 -o root -g tihaya-forma "$fixtures/production.env" /etc/tihaya-forma/production.env
-sudo -u tihaya-forma "$node_bin" --env-file=/etc/tihaya-forma/production.env /opt/tihaya-forma/src/manage.js key:create
 
 sudo install -m 0644 deploy/tihaya-forma.service /etc/systemd/system/tihaya-forma.service
 sudo install -d -m 0755 /etc/systemd/system/tihaya-forma.service.d
-printf '[Service]\nExecStart=\nExecStart=/usr/bin/env APP_MODE=production REQUIRE_ADMIN_CERT=1 %s /opt/tihaya-forma/src/server.js\n' "$node_bin" \
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/env APP_MODE=production REQUIRE_ADMIN_CERT=1 REQUIRE_PROTECTED_CREDENTIALS=1 %s /opt/tihaya-forma/src/server.js\n' "$node_bin" \
   | sudo tee /etc/systemd/system/tihaya-forma.service.d/runtime.conf >/dev/null
 sudo systemd-analyze verify /etc/systemd/system/tihaya-forma.service
 sudo systemctl daemon-reload
@@ -71,6 +71,11 @@ test "$(sudo stat -c '%U %a' /var/lib/tihaya-forma)" = 'tihaya-forma 700'
 sudo findmnt -N "$pid" -n -o VFS-OPTIONS --target /opt/tihaya-forma | grep -Eq '(^|,)ro(,|$)'
 sudo findmnt -N "$pid" -n -o VFS-OPTIONS --target /etc/tihaya-forma | grep -Eq '(^|,)ro(,|$)'
 sudo findmnt -N "$pid" -n -o VFS-OPTIONS --target /var/lib/tihaya-forma | grep -Eq '(^|,)rw(,|$)'
+
+sudo install -d -m 0700 -o tihaya-forma -g tihaya-forma /var/lib/tihaya-forma-ci-backup
+sed "s|/usr/local/bin/node|$node_bin|" deploy/manage-service.sh | sudo tee /opt/tihaya-forma/manage-service.sh >/dev/null
+sudo bash /opt/tihaya-forma/manage-service.sh backup:create /var/lib/tihaya-forma-ci-backup
+test "$(sudo find /var/lib/tihaya-forma-ci-backup -name studio.sqlite -type f | wc -l)" -eq 1
 
 wait_for_event() {
   for _ in {1..20}; do

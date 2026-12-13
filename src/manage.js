@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { createStorageKey, getOtpKey, provisionAdmin, usernameFormat } from './auth.js';
 import { loadConfig, requireUnprivileged } from './config.js';
 import { createBackup, insertBooking, openDatabase, transaction } from './db.js';
@@ -30,9 +31,15 @@ try {
       insertBooking(db, storage.contactsKey, { id, workshop, name, email, guests, comment, status, createdAt: Date.now() - i * 3600000 });
     }));
     console.log('Каталог и три демонстрационные заявки готовы.');
-  } else if (['admin:create', 'admin:reset'].includes(action) && usernameFormat.test(argument ?? '')) {
-    const username = argument;
+  } else if (['admin:create', 'admin:reset'].includes(action)) {
     if (!process.stdout.isTTY && config.production) throw new Error('Откройте доверенный интерактивный терминал.');
+    let username = argument;
+    if (username === undefined && process.stdin.isTTY) {
+      const input = createInterface({ input: process.stdin, output: process.stdout });
+      try { username = await input.question('Логин администратора: '); }
+      finally { input.close(); }
+    }
+    if (!usernameFormat.test(username ?? '')) throw new Error('Логин должен содержать от 3 до 32 строчных латинских букв, цифр, _ или -.');
     const key = getOtpKey(config);
     ({ db } = openDatabase(config.dataDir, key));
     const credentials = await provisionAdmin(db, key, username, action === 'admin:reset');

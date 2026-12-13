@@ -78,23 +78,29 @@ export function loadConfig(env = process.env) {
     }
     assertPrivateLocation(adminCa);
   }
+  const protectedCredentials = production && env.REQUIRE_PROTECTED_CREDENTIALS === '1';
+  if (protectedCredentials && (!env.CREDENTIALS_DIRECTORY || !isAbsolute(env.CREDENTIALS_DIRECTORY))) {
+    throw new Error('Не найден каталог расшифрованных учётных данных systemd.');
+  }
+  const otpKeyFile = protectedCredentials ? join(env.CREDENTIALS_DIRECTORY, 'storage.key') : env.OTP_ENCRYPTION_KEY_FILE;
+  const tlsKey = protectedCredentials ? join(env.CREDENTIALS_DIRECTORY, 'tls.key') : env.TLS_KEY_FILE;
   if (production) {
-    if (!env.TLS_CERT_FILE || !env.TLS_KEY_FILE) {
+    if (!env.TLS_CERT_FILE || !tlsKey) {
       throw new Error('Для production нужны TLS_CERT_FILE и TLS_KEY_FILE.');
     }
-    if (env.OTP_ENCRYPTION_KEY_FILE) {
-      if (env.OTP_ENCRYPTION_KEY || !isAbsolute(env.OTP_ENCRYPTION_KEY_FILE)) {
+    if (otpKeyFile) {
+      if ((!protectedCredentials && env.OTP_ENCRYPTION_KEY) || !isAbsolute(otpKeyFile)) {
         throw new Error('Укажите только абсолютный путь OTP_ENCRYPTION_KEY_FILE или только OTP_ENCRYPTION_KEY.');
       }
-      assertPrivateLocation(env.OTP_ENCRYPTION_KEY_FILE);
+      assertPrivateLocation(otpKeyFile);
     } else if (!/^[a-f0-9]{64}$/i.test(env.OTP_ENCRYPTION_KEY ?? '')) {
       throw new Error('Укажите OTP_ENCRYPTION_KEY_FILE или OTP_ENCRYPTION_KEY (64 hex-символа).');
     }
   }
   return Object.freeze({ production, origin, adminIp, adminCa, adminCertFingerprint, bind, dataDir,
     port: Number(origin.port || (production ? 443 : 80)),
-    tlsCert: env.TLS_CERT_FILE, tlsKey: env.TLS_KEY_FILE,
-    otpKeyFile: production ? env.OTP_ENCRYPTION_KEY_FILE : null,
-    otpKey: production && env.OTP_ENCRYPTION_KEY ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
+    tlsCert: env.TLS_CERT_FILE, tlsKey, protectedCredentials,
+    otpKeyFile: production ? otpKeyFile : null,
+    otpKey: production && !protectedCredentials && env.OTP_ENCRYPTION_KEY ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
     cookieName: production ? '__Host-forma_session' : 'forma_session' });
 }

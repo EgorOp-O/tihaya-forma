@@ -14,6 +14,7 @@ import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
 import { loadTls } from '../src/tls.js';
+import { adminLookup } from '../src/secrets.js';
 
 async function availablePort() {
   const listener = net.createServer();
@@ -181,8 +182,10 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal(direct.includes(Buffer.from(Cookie.split('=')[1])), false);
     assert.equal(direct.includes(Buffer.from(credentials.password)), false);
     assert.equal(direct.includes(Buffer.from(credentials.otpSecret)), false);
+    assert.equal(direct.includes(Buffer.from(login.username)), false);
     const session = await request('/api/admin/session', { headers: { Cookie } });
-    const { csrf, remainingMs } = await session.json();
+    const { csrf, remainingMs, username } = await session.json();
+    assert.equal(username, login.username);
     assert.ok(remainingMs > 0 && remainingMs <= 600000);
     assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
     const antiCsrf = { Cookie, 'X-CSRF-Token': csrf };
@@ -215,10 +218,10 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     const auditEntries = auditOutput.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
     const statusChange = auditEntries.filter(entry => entry.event === 'admin_booking_status_changed');
     assert.equal(statusChange.length, 1);
-    assert.equal(statusChange[0].actor, 'test-admin');
+    assert.equal(statusChange[0].actorRef, adminLookup(key, login.username));
     assert.equal(statusChange[0].bookingId, id);
     assert.equal(statusChange[0].status, 'confirmed');
-    for (const secret of [booking.email, credentials.password, credentials.otpSecret, Cookie, csrf]) {
+    for (const secret of [booking.email, login.username, credentials.password, credentials.otpSecret, Cookie, csrf]) {
       assert.equal(auditOutput.includes(secret), false);
     }
     assert.equal(diagnostics, '');
