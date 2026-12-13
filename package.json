@@ -3,15 +3,22 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.14.0" },
+  "engines": {
+    "node": ">=24.14.0"
+  },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.js",
     "seed": "node --env-file-if-exists=.env src/manage.js seed",
     "key:create": "node --env-file-if-exists=.env src/manage.js key:create",
+    "contacts:keys": "node offline/manage.js keys",
+    "contacts:open": "node offline/manage.js open",
     "backup:create": "node --env-file-if-exists=.env src/manage.js backup:create",
     "admin:create": "node --env-file-if-exists=.env src/manage.js admin:create",
     "admin:reset": "node --env-file-if-exists=.env src/manage.js admin:reset",
     "test": "node --test"
   },
-  "dependencies": { "otpauth": "9.6.0" }
+  "dependencies": {
+    "jose": "6.3.1",
+    "otpauth": "9.6.0"
+  }
 }

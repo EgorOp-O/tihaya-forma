@@ -87,12 +87,15 @@ function initDashboard(root) {
   let page = 1;
   let revision = 0;
   let sessionTimer;
+  const contactTimers = new Set();
   let closed = false;
   const channel = 'BroadcastChannel' in window ? new BroadcastChannel('forma-admin') : null;
 
   function clearPanel() {
     revision++;
     clearTimeout(sessionTimer);
+    for (const timer of contactTimers) clearTimeout(timer);
+    contactTimers.clear();
     list.replaceChildren();
     feedback.hidden = true;
     pagination.hidden = true;
@@ -141,16 +144,64 @@ function initDashboard(root) {
     if (!closed && !document.hidden) show(feedback, error.message, true);
   }
 
-  function bookingCard(record) {
+  function contactControl(record, offline) {
+    const contact = element('div');
+    const button = element('button', offline ? 'Скачать контакты' : 'Показать контакты');
+    button.className = 'button secondary';
+    button.type = 'button';
+    const details = element('div');
+    details.setAttribute('aria-live', 'polite');
+    contact.append(button, details);
+    if (offline) contact.append(element('p', 'Зашифрованный файл для открытия на своём компьютере.'));
+    let timer;
+    function conceal() {
+      clearTimeout(timer);
+      contactTimers.delete(timer);
+      details.replaceChildren();
+      button.textContent = 'Показать контакты';
+    }
+    button.addEventListener('click', async () => {
+      if (details.childElementCount) return conceal();
+      const current = revision;
+      button.disabled = true;
+      feedback.hidden = true;
+      try {
+        const data = await request(`/api/admin/bookings/${record.id}/contact`, {
+          method: 'POST', csrf, body: { version: record.version },
+        });
+        if (closed || current !== revision || document.hidden || !contact.isConnected) return;
+        if (offline) {
+          if (!data.envelope) throw new Error('Не удалось получить зашифрованные контакты.');
+          const link = element('a');
+          link.href = URL.createObjectURL(new Blob([data.envelope], { type: 'application/jose' }));
+          link.download = `contact-${record.id}.jwe`;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+          return;
+        }
+        details.append(element('h2', data.name), element('p', data.email));
+        if (data.comment) {
+          const comment = element('p', data.comment);
+          comment.className = 'booking-comment';
+          details.append(comment);
+        }
+        button.textContent = 'Скрыть контакты';
+        timer = setTimeout(conceal, 60000);
+        contactTimers.add(timer);
+      } catch (error) {
+        if (error.status === 409) await load().catch(report);
+        report(error);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    return contact;
+  }
+
+  function bookingCard(record, offline) {
     const article = element('article');
     article.className = 'booking-item';
-    const contact = element('div');
-    contact.append(element('h2', record.name), element('p', record.email));
-    if (record.comment) {
-      const comment = element('p', record.comment);
-      comment.className = 'booking-comment';
-      contact.append(comment);
-    }
+    const contact = contactControl(record, offline);
     const details = element('div');
     details.append(element('strong', record.workshop), element('p', `Участников: ${record.guests}`),
       element('p', date.format(record.createdAt)), element('p', `№ ${record.id.toUpperCase()}`));
@@ -189,8 +240,8 @@ function initDashboard(root) {
 
   async function load() {
     if (closed || document.hidden) return;
-    const current = ++revision;
-    clearTimeout(sessionTimer);
+    clearPanel();
+    const current = revision;
     const query = new URLSearchParams({ page: String(page) });
     if (filter.value) query.set('status', filter.value);
     let data;
@@ -214,7 +265,7 @@ function initDashboard(root) {
     else {
       const grid = element('div');
       grid.className = 'bookings-grid';
-      grid.append(...data.bookings.map(bookingCard));
+      grid.append(...data.bookings.map(record => bookingCard(record, data.contactMode === 'offline')));
       list.replaceChildren(grid);
     }
     previous.disabled = page <= 1;

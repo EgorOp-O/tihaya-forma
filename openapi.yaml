@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Тихая форма API
-  version: 1.0.0
+  version: 2.0.0
   description: >-
     API каталога и записи на мастер-классы. Административные операции выполняются через закрытый доступ.
 servers:
@@ -68,6 +68,7 @@ paths:
   /api/admin/login:
     post:
       operationId: adminLogin
+      security: [{}, {adminCertificate: []}]
       summary: Войти по паролю и одноразовому коду
       description: Откройте /admin и сохраните cookie формы входа. Передайте значение скрытого поля csrf_token в X-CSRF-Token.
       parameters:
@@ -105,7 +106,7 @@ paths:
     get:
       operationId: getAdminSession
       summary: Проверить сессию и получить CSRF-токен
-      security: [{localSession: []}, {productionSession: []}]
+      security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
       responses:
         '200':
           description: Действующая сессия. Проверка не продлевает срок.
@@ -126,7 +127,7 @@ paths:
     post:
       operationId: adminLogout
       summary: Завершить сессию
-      security: [{localSession: []}, {productionSession: []}]
+      security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
       parameters:
         - $ref: '#/components/parameters/Origin'
         - $ref: '#/components/parameters/Csrf'
@@ -149,7 +150,7 @@ paths:
     get:
       operationId: listBookings
       summary: Получить список заявок и счётчики по всем статусам
-      security: [{localSession: []}, {productionSession: []}]
+      security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
       parameters:
         - name: status
           in: query
@@ -159,14 +160,15 @@ paths:
           schema: {type: integer, minimum: 1, maximum: 999999, default: 1}
       responses:
         '200':
-          description: Страница заявок от новых к старым
+          description: Страница заявок от новых к старым без контактных данных
           content:
             application/json:
               schema:
                 type: object
-                required: [bookings, counts, total, page, pageSize, remainingMs]
+                required: [bookings, counts, total, page, pageSize, remainingMs, contactMode]
                 properties:
                   bookings: {type: array, items: {$ref: '#/components/schemas/Booking'}}
+                  contactMode: {type: string, enum: [local, offline], description: В production всегда offline}
                   remainingMs: {$ref: '#/components/schemas/RemainingMs'}
                   counts:
                     type: object
@@ -183,11 +185,70 @@ paths:
         '422': {$ref: '#/components/responses/Validation'}
         '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
+  /api/admin/bookings/{id}/contact:
+    post:
+      operationId: releaseBookingContact
+      summary: Получить контакты одной заявки
+      description: >-
+        Нужны действующая сессия, Origin, X-CSRF-Token и текущая версия заявки.
+        При превышении лимита сервер возвращает 429 с Retry-After.
+        В production выдаётся только JWE для локальной расшифровки.
+      security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/BookingId'}
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: {type: integer, minimum: 1}
+      responses:
+        '200':
+          description: Контакты в формате contactMode из ответа списка заявок
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    description: offline
+                    additionalProperties: false
+                    required: [envelope]
+                    properties:
+                      envelope: {type: string, description: JWE Compact с RSA-OAEP-256 и A256GCM}
+                  - type: object
+                    description: local
+                    additionalProperties: false
+                    required: [name, email, comment]
+                    properties:
+                      name: {type: string}
+                      email: {type: string, format: email}
+                      comment: {type: string}
+        '400': {$ref: '#/components/responses/BadJson'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Версия заявки устарела
+          content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '429': {$ref: '#/components/responses/RateLimit'}
+        '503': {$ref: '#/components/responses/Busy'}
   /api/admin/bookings/{id}:
     patch:
       operationId: updateBookingStatus
       summary: Сменить статус заявки
-      security: [{localSession: []}, {productionSession: []}]
+      security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
       parameters:
         - name: id
           in: path
@@ -234,6 +295,7 @@ paths:
         '503': {$ref: '#/components/responses/Busy'}
 components:
   securitySchemes:
+    adminCertificate: {type: mutualTLS, description: Клиентский сертификат администратора для production}
     localSession: {type: apiKey, in: cookie, name: forma_session}
     productionSession: {type: apiKey, in: cookie, name: __Host-forma_session}
   parameters:
@@ -272,14 +334,12 @@ components:
         price: {type: integer, minimum: 0, description: Цена в BYN за человека}
     Booking:
       type: object
-      required: [id, workshop, name, email, guests, comment, status, version, createdAt]
+      additionalProperties: false
+      required: [id, workshop, guests, status, version, createdAt]
       properties:
         id: {$ref: '#/components/schemas/BookingId'}
         workshop: {type: string, description: Название мастер-класса}
-        name: {type: string}
-        email: {type: string, format: email}
         guests: {type: integer, minimum: 1, maximum: 4}
-        comment: {type: string}
         status: {$ref: '#/components/schemas/Status'}
         version: {type: integer, minimum: 1}
         createdAt: {type: integer, description: Время создания в миллисекундах Unix}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -15,6 +15,7 @@ import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
 import { loadTls } from '../src/tls.js';
 import { adminLookup } from '../src/secrets.js';
+import { decryptContact, generateRecipient } from '../offline/contacts.js';
 
 async function availablePort() {
   const listener = net.createServer();
@@ -34,25 +35,35 @@ test('admin IP is an exact canonical address and production rejects unsafe confi
   assert.throws(() => loadConfig({ APP_ORIGIN: 'http://0.0.0.0:3000' }));
   assert.throws(() => loadConfig({ ADMIN_IP: '203.0.113.2' }));
   const production = { APP_MODE: 'production', APP_ORIGIN: 'https://studio.example.com',
+    ADMIN_TLS_CA_FILE: join(tmpdir(), 'admin.pem'), ADMIN_TLS_CERT_SHA256: 'a'.repeat(64),
+    CONTACTS_PUBLIC_KEY_FILE: join(tmpdir(), 'contacts.pem'), CONTACTS_PUBLIC_KEY_SHA256: 'b'.repeat(64),
     TLS_CERT_FILE: 'cert', TLS_KEY_FILE: 'key', OTP_ENCRYPTION_KEY: 'aa'.repeat(32) };
   assert.throws(() => loadConfig({ ...production, ADMIN_IP: '::ffff:127.0.0.1' }));
   const config = loadConfig({ ...production, ADMIN_IP: '203.0.113.2' });
   assert.equal(config.adminIp, '203.0.113.2');
-  assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2', REQUIRE_ADMIN_CERT: '1' }), /ADMIN_TLS_CA_FILE/);
+  assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2', ADMIN_TLS_CA_FILE: '' }), /ADMIN_TLS_CA_FILE/);
+  assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2', CONTACTS_PUBLIC_KEY_FILE: '' }), /CONTACTS_PUBLIC_KEY_FILE/);
   assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2', ADMIN_TLS_CERT_SHA256: 'bad' }), /ADMIN_TLS_CERT_SHA256/);
   assert.throws(() => requireUnprivileged(config, 0), /непривилегированной/);
   assert.doesNotThrow(() => requireUnprivileged(config, 1000));
   assert.doesNotThrow(() => requireUnprivileged(loadConfig({}), 0));
 });
 
-test('visitor booking to authenticated admin status change', { timeout: 30000 }, async t => {
+test('visitor booking to authenticated admin status change', { timeout: 60000 }, t => bookingFlow(t, false));
+test('offline contact access returns only a JWE and still allows status changes', { timeout: 60000 }, t => bookingFlow(t, true));
+
+async function bookingFlow(t, offline) {
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-test-'));
   t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
   const origin = `http://127.0.0.1:${await availablePort()}`;
   const env = { ...process.env, APP_MODE: 'local', APP_ORIGIN: origin, APP_DATA_DIR: join(directory, 'storage'), ADMIN_IP: '' };
+  const keys = offline ? generateRecipient() : null;
+  env.CONTACTS_PUBLIC_KEY_FILE = offline ? join(directory, 'contacts-public.pem') : '';
+  env.CONTACTS_PUBLIC_KEY_SHA256 = keys?.id ?? '';
+  if (offline) await writeFile(env.CONTACTS_PUBLIC_KEY_FILE, keys.publicKey);
   const config = loadConfig(env);
   const key = getOtpKey(config);
-  const { db: database } = openDatabase(config.dataDir, key);
+  const { db: database } = await openDatabase(config.dataDir, key);
   const credentials = await provisionAdmin(database, key, 'test-admin', false);
   database.close();
 
@@ -195,12 +206,25 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     const page = await adminBookings.json();
     assert.ok(page.remainingMs > 0 && page.remainingMs <= 600000);
     assert.equal(page.counts.new, 1);
-    assert.equal(page.bookings[0].email, booking.email);
-    assert.equal(page.bookings[0].name, booking.name);
-    assert.equal(page.bookings[0].comment, booking.comment);
-    assert.equal(Object.hasOwn(page.bookings[0], 'contactCiphertext'), false);
+    assert.equal(page.contactMode, offline ? 'offline' : 'local');
+    assert.deepEqual(Object.keys(page.bookings[0]).sort(), ['createdAt', 'guests', 'id', 'status', 'version', 'workshop']);
 
     const target = `/api/admin/bookings/${id}`;
+    const reveal = target + '/contact';
+    const view = { version: 1 };
+    assert.equal((await request(reveal, write('POST', view, {}))).status, 401);
+    assert.equal((await request(reveal, write('POST', view, { Cookie }))).status, 403);
+    assert.equal((await request(reveal, write('POST', view, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
+    const contact = await request(reveal, write('POST', view, antiCsrf));
+    assert.equal(contact.headers.get('cache-control'), 'no-store');
+    const data = await contact.json();
+    if (offline) assert.deepEqual(Object.keys(data), ['envelope']);
+    const opened = offline ? await decryptContact(data.envelope, id, keys.privateKey, keys.passphrase) : data;
+    assert.deepEqual(opened, { name: booking.name, email: booking.email, comment: booking.comment });
+    for (let i = 1; i < 10; i++) assert.equal((await request(reveal, write('POST', view, antiCsrf))).status, 200);
+    const limited = await request(reveal, write('POST', view, antiCsrf));
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get('retry-after')) > 0);
     const update = { status: 'confirmed', version: page.bookings[0].version };
     assert.equal((await request(target, write('PATCH', update, { Cookie }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { Cookie, 'X-CSRF-Token': 'a'.repeat(43) }))).status, 403);
@@ -208,6 +232,7 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal((await request(target, write('PATCH', { ...update, guests: 4 }, antiCsrf))).status, 422);
     const changed = await request(target, write('PATCH', update, antiCsrf));
     assert.deepEqual(await changed.json(), { id, status: 'confirmed', version: 2 });
+    assert.equal((await request(reveal, write('POST', view, antiCsrf))).status, 409);
     assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 409);
     const confirmed = await request('/api/admin/bookings?status=confirmed', { headers: { Cookie } });
     assert.equal((await confirmed.json()).bookings[0].id, id);
@@ -215,8 +240,11 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal((await request('/api/admin/logout', write('POST', undefined, antiCsrf))).status, 204);
     assert.equal((await request('/api/admin/bookings', { headers: { Cookie } })).status, 401);
     assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 401);
+    assert.equal((await request(reveal, write('POST', { version: 2 }, antiCsrf))).status, 401);
     const auditEntries = auditOutput.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
     const statusChange = auditEntries.filter(entry => entry.event === 'admin_booking_status_changed');
+    assert.equal(auditEntries.filter(entry => entry.event === 'admin_contact_released').length, 10);
+    if (offline) assert.equal(auditOutput.includes(data.envelope), false);
     assert.equal(statusChange.length, 1);
     assert.equal(statusChange[0].actorRef, adminLookup(key, login.username));
     assert.equal(statusChange[0].bookingId, id);
@@ -231,7 +259,7 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
       await once(server, 'exit');
     }
   }
-});
+}
 
 function locateOpenSsl() {
   if (spawnSync('openssl', ['version'], { windowsHide: true }).status === 0) return 'openssl';
@@ -252,11 +280,16 @@ test('production HTTPS exposes public pages and closes admin routes to other IPs
   privateDir(secrets);
   const key = join(secrets, 'tls.key');
   const generated = spawnSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '1',
-    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert],
+    '-subj', '/CN=127.0.0.1', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert],
   { windowsHide: true, encoding: 'utf8', timeout: 15000 });
   assert.equal(generated.status, 0, 'Failed to create a disposable certificate');
   const origin = `https://127.0.0.1:${await availablePort()}`;
+  const recipient = generateRecipient();
+  const publicFile = join(directory, 'contacts-public.pem');
+  await writeFile(publicFile, recipient.publicKey);
   const env = { ...process.env, APP_MODE: 'production', APP_ORIGIN: origin, APP_BIND: '127.0.0.1',
+    ADMIN_TLS_CA_FILE: cert, ADMIN_TLS_CERT_SHA256: 'a'.repeat(64),
+    CONTACTS_PUBLIC_KEY_FILE: publicFile, CONTACTS_PUBLIC_KEY_SHA256: recipient.id,
     APP_DATA_DIR: join(directory, 'storage'), ADMIN_IP: '192.0.2.1', TLS_CERT_FILE: cert, TLS_KEY_FILE: key,
     OTP_ENCRYPTION_KEY: 'aa'.repeat(32), OTP_ENCRYPTION_KEY_FILE: '' };
   const config = loadConfig(env);

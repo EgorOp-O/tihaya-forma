@@ -37,17 +37,22 @@ for client in allowed other; do
     -out "$fixtures/$client.pem" 2>/dev/null
 done
 sudo install -m 0644 "$fixtures/admin-ca.pem" /etc/tihaya-forma/tls/admin-ca.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$fixtures/contacts-private.pem" 2>/dev/null
+openssl pkey -in "$fixtures/contacts-private.pem" -pubout -out "$fixtures/contacts-public.pem"
+sudo install -m 0644 "$fixtures/contacts-public.pem" /etc/tihaya-forma/contacts-public.pem
+recipient="$(openssl pkey -in "$fixtures/contacts-private.pem" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
 fingerprint="$(openssl x509 -in "$fixtures/allowed.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
 sudo ip address add 192.0.2.2/32 dev lo
 sed -e 's|^APP_ORIGIN=.*|APP_ORIGIN=https://127.0.0.1:8443|' \
   -e 's|^APP_BIND=.*|APP_BIND=127.0.0.1|' -e 's|^ADMIN_IP=.*|ADMIN_IP=192.0.2.2|' \
   -e "s|^ADMIN_TLS_CERT_SHA256=.*|ADMIN_TLS_CERT_SHA256=$fingerprint|" \
+  -e "s|^CONTACTS_PUBLIC_KEY_SHA256=.*|CONTACTS_PUBLIC_KEY_SHA256=$recipient|" \
   deploy/production.env.example > "$fixtures/production.env"
 sudo install -m 0640 -o root -g tihaya-forma "$fixtures/production.env" /etc/tihaya-forma/production.env
 
 sudo install -m 0644 deploy/tihaya-forma.service /etc/systemd/system/tihaya-forma.service
 sudo install -d -m 0755 /etc/systemd/system/tihaya-forma.service.d
-printf '[Service]\nExecStart=\nExecStart=/usr/bin/env APP_MODE=production REQUIRE_ADMIN_CERT=1 REQUIRE_PROTECTED_CREDENTIALS=1 %s /opt/tihaya-forma/src/server.js\n' "$node_bin" \
+printf '[Service]\nExecStart=\nExecStart=/usr/bin/env APP_MODE=production REQUIRE_PROTECTED_CREDENTIALS=1 %s /opt/tihaya-forma/src/server.js\n' "$node_bin" \
   | sudo tee /etc/systemd/system/tihaya-forma.service.d/runtime.conf >/dev/null
 sudo systemd-analyze verify /etc/systemd/system/tihaya-forma.service
 sudo systemctl daemon-reload
@@ -66,6 +71,9 @@ test "$(admin_response --interface 192.0.2.2 --cert "$fixtures/other.pem" --key 
 test "$(admin_response --interface 192.0.2.2 --cert "$fixtures/allowed.pem" --key "$fixtures/allowed.key")" = 200
 
 pid="$(systemctl show -p MainPID --value tihaya-forma.service)"
+test "$(systemctl show -p MemorySwapMax --value tihaya-forma.service)" = 0
+systemctl show -p SystemCallFilter --value tihaya-forma.service | grep -qw connect
+sudo awk '/^Seccomp:/ {filter = $2} END {exit !(filter == 2)}' "/proc/$pid/status"
 sudo awk '/^Uid:/ { user = $2 } /^NoNewPrivs:/ { locked = $2 } END { exit !(user > 0 && locked == 1) }' "/proc/$pid/status"
 test "$(sudo stat -c '%U %a' /var/lib/tihaya-forma)" = 'tihaya-forma 700'
 sudo findmnt -N "$pid" -n -o VFS-OPTIONS --target /opt/tihaya-forma | grep -Eq '(^|,)ro(,|$)'

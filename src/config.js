@@ -72,11 +72,19 @@ export function loadConfig(env = process.env) {
   assertPrivateLocation(dataDir);
   const adminCa = production ? env.ADMIN_TLS_CA_FILE : null;
   const adminCertFingerprint = production ? env.ADMIN_TLS_CERT_SHA256?.toUpperCase() : null;
-  if (production && (env.REQUIRE_ADMIN_CERT === '1' || adminCa || adminCertFingerprint)) {
+  if (production) {
     if (!adminCa || !isAbsolute(adminCa) || !/^[A-F0-9]{64}$/.test(adminCertFingerprint ?? '')) {
       throw new Error('Для клиентского TLS админки нужны абсолютный ADMIN_TLS_CA_FILE и ADMIN_TLS_CERT_SHA256 (64 hex-символа).');
     }
     assertPrivateLocation(adminCa);
+  }
+  const contactsPublicFile = env.CONTACTS_PUBLIC_KEY_FILE || null;
+  const contactsFingerprint = env.CONTACTS_PUBLIC_KEY_SHA256?.toLowerCase();
+  if (production || contactsPublicFile || contactsFingerprint) {
+    if (!contactsPublicFile || !isAbsolute(contactsPublicFile) || !/^[a-f0-9]{64}$/.test(contactsFingerprint ?? '')) {
+      throw new Error('Для защиты контактов укажите абсолютный CONTACTS_PUBLIC_KEY_FILE и CONTACTS_PUBLIC_KEY_SHA256.');
+    }
+    assertPrivateLocation(contactsPublicFile);
   }
   const protectedCredentials = production && env.REQUIRE_PROTECTED_CREDENTIALS === '1';
   if (protectedCredentials && (!env.CREDENTIALS_DIRECTORY || !isAbsolute(env.CREDENTIALS_DIRECTORY))) {
@@ -99,7 +107,7 @@ export function loadConfig(env = process.env) {
   }
   return Object.freeze({ production, origin, adminIp, adminCa, adminCertFingerprint, bind, dataDir,
     port: Number(origin.port || (production ? 443 : 80)),
-    tlsCert: env.TLS_CERT_FILE, tlsKey, protectedCredentials,
+    tlsCert: env.TLS_CERT_FILE, tlsKey, protectedCredentials, contactsPublicFile, contactsFingerprint,
     otpKeyFile: production ? otpKeyFile : null,
     otpKey: production && !protectedCredentials && env.OTP_ENCRYPTION_KEY ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
     cookieName: production ? '__Host-forma_session' : 'forma_session' });

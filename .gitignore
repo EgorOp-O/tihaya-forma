@@ -18,6 +18,9 @@ node_modules/
 *.db-*
 *.bak
 *.secret
+*.jwe
+*.age
+*.p8
 secrets/
 credentials/
 backups/

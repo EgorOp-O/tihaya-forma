@@ -31,6 +31,18 @@ export function adminIdentityKey(masterKey) {
   return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:admin-name:v1', 32));
 }
 
+export function passwordKey(masterKey) {
+  return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:password-verifier:v1', 32));
+}
+
+export function passwordContext(ref, salt, otpCiphertext) {
+  return JSON.stringify(['password', ref, salt, otpCiphertext]);
+}
+
+export function peerRef(key, ip) {
+  return createHmac('sha256', key).update('forma:peer:').update(ip).digest('hex');
+}
+
 export function sessionTag(key, { hash, username, ip, expiresAt, idleUntil }) {
   return createHmac('sha256', key).update(JSON.stringify([hash, username, ip, expiresAt, idleUntil])).digest();
 }

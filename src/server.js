@@ -4,7 +4,8 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
-import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
+import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, releaseContact, statuses } from './db.js';
+import { loadRecipient } from './contacts.js';
 import { cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
   readAdminName, reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from './limits.js';
@@ -16,7 +17,7 @@ const config = loadConfig();
 requireUnprivileged(config);
 const tls = config.production ? loadTls(config) : null;
 const otpKey = getOtpKey(config);
-const { db, contactsKey } = openDatabase(config.dataDir, otpKey, { server: true });
+const { db, vault } = await openDatabase(config.dataDir, otpKey, { server: true, recipient: loadRecipient(config) });
 const sessionIntegrityKey = sessionKey(otpKey);
 const limit = 4096;
 const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -190,7 +191,7 @@ async function publicApi(req, res, path, ip) {
     enforceQuota(res, requestRetry);
     const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent']));
     const id = randomBytes(8).toString('hex');
-    const storageRetry = insertPublicBooking(db, contactsKey, { id, ...fields });
+    const storageRetry = await insertPublicBooking(db, vault, { id, ...fields });
     if (storageRetry && config.production) countLimitEvent('booking_capacity');
     enforceQuota(res, storageRetry);
     return json(res, 201, { id, status: 'new' });
@@ -253,19 +254,30 @@ async function adminApi(req, res, path, query, ip) {
     if ((status && !statuses.includes(status)) || !/^[1-9][0-9]{0,5}$/.test(page)) throw inputError('Проверьте фильтр и номер страницы.');
     const active = activeSession(db, sessionIntegrityKey, session.hash, ip, Date.now(), true);
     if (!active) throw new RequestError(401, 'Войдите в панель администратора.');
-    const result = listBookings(db, contactsKey, status, Number(page));
+    const result = listBookings(db, vault, status, Number(page));
     return json(res, 200, { ...result, remainingMs: Math.max(0, active.idleUntil - Date.now()) });
   }
   const parts = path.split('/');
-  if (parts.length === 5 && parts[3] === 'bookings' && bookingId.test(parts[4])) {
-    requireMethod(req, res, 'PATCH');
+  const contactRequest = parts.length === 6 && parts[5] === 'contact';
+  if ((parts.length === 5 || contactRequest) && parts[3] === 'bookings' && bookingId.test(parts[4])) {
+    requireMethod(req, res, contactRequest ? 'POST' : 'PATCH');
     requireCsrf(req, session);
-    const { status, version } = await readJson(req, res, ['status', 'version']);
-    if (!statuses.includes(status) || !Number.isSafeInteger(version) || version < 1) throw inputError('Проверьте статус и версию заявки.');
-    const result = changeStatus(db, sessionIntegrityKey, parts[4], status, version, session, ip);
+    const { status, version } = await readJson(req, res, contactRequest ? ['version'] : ['status', 'version']);
+    if ((!contactRequest && !statuses.includes(status)) || !Number.isSafeInteger(version) || version < 1) {
+      throw inputError('Проверьте статус и версию заявки.');
+    }
+    const result = contactRequest
+      ? releaseContact(db, vault, sessionIntegrityKey, parts[4], version, session, ip)
+      : changeStatus(db, vault, sessionIntegrityKey, parts[4], status, version, session, ip);
     if (result.error === 401) throw new RequestError(401, 'Войдите в панель администратора.');
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
+    if (contactRequest) {
+      if (result.retryAfter) countLimitEvent('contact_reads');
+      enforceQuota(res, result.retryAfter, 'Лимит просмотра контактов исчерпан. Попробуйте позже.');
+      audit('admin_contact_released', { actorRef: session.username, bookingId: parts[4], version });
+      return json(res, 200, result.contact);
+    }
     audit('admin_booking_status_changed', { actorRef: session.username, bookingId: result.id, status: result.status, version: result.version });
     return json(res, 200, result);
   }

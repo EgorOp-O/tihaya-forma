@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { Secret, TOTP } from 'otpauth';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
 import { activeSession, privateDir, privateFile, saveSession, transaction } from './db.js';
-import { adminIdentityKey, adminLookup, readServiceCredential, seal, unseal } from './secrets.js';
+import { adminIdentityKey, adminLookup, passwordContext, passwordKey, readServiceCredential, seal, unseal } from './secrets.js';
 import { windowsProtect } from './windows-secrets.js';
 
 const scryptAsync = promisify(scrypt);
@@ -123,15 +123,16 @@ export async function provisionAdmin(db, key, username, reset) {
   const hash = (await derivePassword(password, salt)).toString('hex');
   const otp = new TOTP({ issuer: 'Тихая форма', label: username, secret: new Secret({ size: 20 }) });
   const ciphertext = seal(otp.secret.base32, ref, key);
+  const verifier = seal(hash, passwordContext(ref, salt, ciphertext), passwordKey(key));
   transaction(db, () => {
     if (!reset) {
       const { changes } = db.prepare(`INSERT OR IGNORE INTO admins
-        (username, password_salt, password_hash, otp_ciphertext, identity_ciphertext) VALUES (?, ?, ?, ?, ?)`)
-        .run(ref, salt, hash, ciphertext, seal(username, ref, adminIdentityKey(key)));
+        (username, password_salt, password_ciphertext, otp_ciphertext, identity_ciphertext) VALUES (?, ?, ?, ?, ?)`)
+        .run(ref, salt, verifier, ciphertext, seal(username, ref, adminIdentityKey(key)));
       if (!changes) throw new Error('Такой администратор уже существует.');
     } else {
-      const { changes } = db.prepare('UPDATE admins SET password_salt = ?, password_hash = ?, otp_ciphertext = ?, last_step = -1 WHERE username = ?')
-        .run(salt, hash, ciphertext, ref);
+      const { changes } = db.prepare('UPDATE admins SET password_salt = ?, password_ciphertext = ?, otp_ciphertext = ?, last_step = -1 WHERE username = ?')
+        .run(salt, verifier, ciphertext, ref);
       if (!changes) throw new Error('Администратор не найден.');
       db.prepare('DELETE FROM sessions WHERE username = ?').run(ref);
       db.exec('DELETE FROM login_attempts');
@@ -158,9 +159,10 @@ export function reserveLoginAttempt(db, now = Date.now()) {
 
 export async function login(db, otpKey, sessionKey, ip, { username, password, code }) {
   const ref = adminLookup(otpKey, username);
-  const admin = db.prepare('SELECT password_salt, password_hash, otp_ciphertext FROM admins WHERE username = ?').get(ref);
+  const admin = db.prepare('SELECT password_salt, password_ciphertext, otp_ciphertext FROM admins WHERE username = ?').get(ref);
   const candidate = await derivePassword(password, admin?.password_salt ?? dummySalt);
-  const expected = admin ? Buffer.from(admin.password_hash, 'hex') : dummyHash;
+  const expected = admin ? Buffer.from(unseal(admin.password_ciphertext,
+    passwordContext(ref, admin.password_salt, admin.otp_ciphertext), passwordKey(otpKey)), 'hex') : dummyHash;
   if (expected.length !== candidate.length || !timingSafeEqual(candidate, expected) || !admin) return null;
   const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, ref, otpKey)) });
   const timestamp = Date.now();
@@ -168,8 +170,8 @@ export async function login(db, otpKey, sessionKey, ip, { username, password, co
   if (delta === null) return null;
   const step = Math.floor(timestamp / (otp.period * 1000)) + delta;
   return transaction(db, () => {
-    const consumed = db.prepare('UPDATE admins SET last_step = ? WHERE username = ? AND last_step < ? AND password_hash = ?')
-      .run(step, ref, step, admin.password_hash).changes;
+    const consumed = db.prepare('UPDATE admins SET last_step = ? WHERE username = ? AND last_step < ? AND password_ciphertext = ?')
+      .run(step, ref, step, admin.password_ciphertext).changes;
     if (!consumed) return null;
     const token = randomBytes(32).toString('base64url');
     db.prepare('DELETE FROM sessions WHERE idle_until <= ? OR username = ?').run(timestamp, ref);
