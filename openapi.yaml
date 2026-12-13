@@ -27,8 +27,10 @@ paths:
     post:
       operationId: createBooking
       summary: Отправить заявку
+      description: Откройте /booking и сохраните cookie forma_booking_form (в HTTPS-режиме __Host-forma_booking_form). Передайте значение скрытого поля csrf_token в X-CSRF-Token.
       parameters:
         - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Csrf'
       requestBody:
         required: true
         content:
@@ -66,8 +68,10 @@ paths:
     post:
       operationId: adminLogin
       summary: Войти по паролю и одноразовому коду
+      description: Откройте /admin и сохраните cookie формы входа. Передайте значение скрытого поля csrf_token в X-CSRF-Token.
       parameters:
         - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Csrf'
       requestBody:
         required: true
         content:

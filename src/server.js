@@ -5,7 +5,8 @@ import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig } from './config.js';
 import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
-import { cookie, csrfMatches, currentSession, getOtpKey, login, reserveLoginAttempt, usernameFormat } from './auth.js';
+import { cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
+  reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter } from './limits.js';
 import { sessionKey } from './secrets.js';
 import { loadTls } from './tls.js';
@@ -73,6 +74,13 @@ function requireCsrf(req, session) {
   requireOrigin(req);
   if (req.headersDistinct['x-csrf-token']?.length !== 1 || !csrfMatches(session, req.headers['x-csrf-token'])) {
     throw new RequestError(403, 'Недействительный защитный токен.');
+  }
+}
+
+function requireFormToken(req, purpose) {
+  requireOrigin(req);
+  if (req.headersDistinct['x-csrf-token']?.length !== 1 || !formTokenMatches(sessionIntegrityKey, config, req, purpose)) {
+    throw new RequestError(403, 'Форма устарела. Обновите страницу и повторите отправку.');
   }
 }
 
@@ -156,7 +164,7 @@ async function publicApi(req, res, path, ip) {
   }
   if (path === '/api/bookings') {
     requireMethod(req, res, 'POST');
-    requireOrigin(req);
+    requireFormToken(req, 'booking');
     enforceQuota(res, takeBookingAttempt(ip));
     const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent']));
     const id = randomBytes(8).toString('hex');
@@ -169,7 +177,7 @@ async function publicApi(req, res, path, ip) {
 async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/login') {
     requireMethod(req, res, 'POST');
-    requireOrigin(req);
+    requireFormToken(req, 'login');
     const { username, password, code } = await readJson(req, res, ['username', 'password', 'code']);
     if (typeof username !== 'string' || !usernameFormat.test(username) || typeof password !== 'string'
       || password.length < 1 || password.length > 128 || typeof code !== 'string' || !/^[0-9]{6}$/.test(code)) throw inputError();
@@ -240,7 +248,6 @@ async function adminApi(req, res, path, query, ip) {
 
 const pages = new Map([
   ['/', () => views.home(listWorkshops(db))], ['/workshops', () => views.catalog(listWorkshops(db))],
-  ['/booking', query => views.booking(listWorkshops(db), query.get('workshop'))],
   ['/studio', views.studio], ['/privacy', views.privacy],
 ]);
 
@@ -276,7 +283,15 @@ async function handle(req, res) {
       res.setHeader('Allow', 'GET, HEAD');
       throw new RequestError(405, 'Метод не поддерживается.');
     }
-    if (path === '/admin') return html(res, 200, views.admin(currentSession(db, sessionIntegrityKey, config, req, ip)));
+    if (path === '/admin') {
+      const session = currentSession(db, sessionIntegrityKey, config, req, ip);
+      const csrf = session ? null : issueFormToken(sessionIntegrityKey, config, req, res, 'login');
+      return html(res, 200, views.admin(session, csrf));
+    }
+    if (path === '/booking') {
+      const csrf = issueFormToken(sessionIntegrityKey, config, req, res, 'booking');
+      return html(res, 200, views.booking(listWorkshops(db), query.get('workshop'), csrf));
+    }
     const asset = assets.get(path);
     if (asset) {
       res.setHeader('Cache-Control', asset.type.startsWith('image/') ? 'public, max-age=3600' : 'no-cache');

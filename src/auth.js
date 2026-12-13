@@ -142,11 +142,48 @@ export function cookie(config, token) {
   return `${config.cookieName}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${token ? sessionSeconds : 0}${config.production ? '; Secure' : ''}`;
 }
 
-export function currentSession(db, key, config, req, ip) {
+function readCookie(req, name) {
   const pairs = (req.headers.cookie ?? '').split(';').map(pair => pair.trim())
-    .filter(pair => pair.startsWith(`${config.cookieName}=`));
-  if (pairs.length !== 1) return null;
-  const token = pairs[0].slice(config.cookieName.length + 1);
+    .filter(pair => pair.startsWith(`${name}=`));
+  return pairs.length === 1 ? pairs[0].slice(name.length + 1) : '';
+}
+
+const formSeconds = 3600;
+
+function formCookieName(config, purpose) {
+  return `${config.production ? '__Host-' : ''}forma_${purpose}_form`;
+}
+
+function liveFormCookie(req, name, now) {
+  const value = readCookie(req, name);
+  const match = /^(\d{10})\.[A-Za-z0-9_-]{43}$/.exec(value);
+  const deadline = match ? Number(match[1]) : 0;
+  return deadline > now && deadline <= now + formSeconds ? value : '';
+}
+
+function formToken(key, purpose, value) {
+  return createHmac('sha256', key).update(`forma:form-csrf:${purpose}:${value}`).digest('base64url');
+}
+
+export function issueFormToken(key, config, req, res, purpose) {
+  const now = Math.floor(Date.now() / 1000);
+  const name = formCookieName(config, purpose);
+  let value = liveFormCookie(req, name, now);
+  if (!value) {
+    value = `${now + formSeconds}.${randomBytes(32).toString('base64url')}`;
+    res.setHeader('Set-Cookie',
+      `${name}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${formSeconds}${config.production ? '; Secure' : ''}`);
+  }
+  return formToken(key, purpose, value);
+}
+
+export function formTokenMatches(key, config, req, purpose) {
+  const value = liveFormCookie(req, formCookieName(config, purpose), Math.floor(Date.now() / 1000));
+  return Boolean(value) && csrfMatches({ csrf: formToken(key, purpose, value) }, req.headers['x-csrf-token']);
+}
+
+export function currentSession(db, key, config, req, ip) {
+  const token = readCookie(req, config.cookieName);
   if (!/^[\w-]{43}$/.test(token)) return null;
   const session = activeSession(db, key, hashToken(token), ip);
   return session ? { ...session, csrf: createHmac('sha256', token).update('forma:csrf').digest('base64url') } : null;

@@ -46,8 +46,8 @@ function bindForm(id, feedbackId, submit) {
   });
 }
 
-bindForm('booking-form', 'booking-feedback', async (form, fields, feedback) => {
-  const result = await request('/api/bookings', { method: 'POST', body: {
+bindForm('booking-form', 'booking-feedback', async (form, { csrf_token: csrf, ...fields }, feedback) => {
+  const result = await request('/api/bookings', { method: 'POST', csrf, body: {
     ...fields, email: fields.email.trim(), guests: Number(fields.guests), consent: fields.consent === 'on',
   } });
   form.reset();
@@ -55,8 +55,8 @@ bindForm('booking-form', 'booking-feedback', async (form, fields, feedback) => {
   feedback.focus();
 });
 
-bindForm('login-form', 'login-feedback', async (form, fields) => {
-  await request('/api/admin/login', { method: 'POST', body: fields });
+bindForm('login-form', 'login-feedback', async (form, { csrf_token: csrf, ...fields }) => {
+  await request('/api/admin/login', { method: 'POST', csrf, body: fields });
   form.reset();
   location.replace('/admin');
 });

@@ -62,10 +62,11 @@ export function studio() {
     <div class="story"><img src="/assets/hero.webp" alt="Мастер за гончарным кругом" width="1200" height="940"><div><h2>Как проходит занятие</h2><p>Мы знакомимся с глиной, выбираем форму и пробуем несколько движений вместе с мастером. Дальше у каждого свой темп.</p><p>После занятия изделие высыхает и отправляется в печь. Когда его можно забрать, мы сообщаем об этом по почте.</p><a class="button" href="/workshops">Посмотреть занятия ${arrow}</a></div></div></section>`);
 }
 
-export function booking(workshops, selected) {
+export function booking(workshops, selected, csrf) {
   return layout('Записаться', '/booking', `<section class="wrap page form-page">
     ${heading('Запись', 'Время для глины', 'Оставьте заявку. Администратор свяжется с вами по почте, чтобы согласовать дату и время.')}
     <div class="form-layout"><form id="booking-form" class="form-panel" action="/api/bookings" method="post">
+      <input type="hidden" name="csrf_token" value="${escape(csrf)}">
       <label>Мастер-класс<select name="workshop" required><option value="">Выберите занятие</option>${workshops.map(item => `<option value="${escape(item.slug)}"${selected === item.slug ? ' selected' : ''}>${escape(item.title)}</option>`).join('')}</select></label>
       <div class="form-row"><label>Ваше имя<input name="name" autocomplete="name" minlength="2" maxlength="80" required></label><label>Электронная почта<input type="email" name="email" autocomplete="email" maxlength="254" required></label></div>
       <label>Количество участников<select name="guests" required><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
@@ -79,14 +80,14 @@ export function booking(workshops, selected) {
 export function privacy() {
   return layout('Обработка данных', '/privacy', `<section class="wrap page prose">${heading('Информация для посетителей', 'Обработка данных', '')}
     <p>Форма записи сохраняет имя, адрес электронной почты, выбранное занятие, число участников и пожелания, если вы их указали. Эти сведения используются для обработки заявки и согласования занятия.</p>
-    <p>Данные заявки доступны администратору студии после входа. На сайте они публично не отображаются. Для административного входа используется сеансовый файл cookie.</p>
+    <p>Данные заявки доступны администратору студии после входа. На сайте они публично не отображаются. Для защиты форм используются временные файлы cookie. Для административного входа используется сеансовый файл cookie.</p>
     <p>«Тихая форма» — учебный проект. Для демонстрации используйте вымышленные контакты.</p></section>`);
 }
 
-export function admin(session) {
+export function admin(session, csrf) {
   if (!session) return layout('Вход администратора', '/admin', `<section class="wrap page login-page">
     ${heading('Администрирование', 'Вход', 'Введите логин, пароль и код из приложения-аутентификатора.')}
-    <form id="login-form" class="form-panel" action="/api/admin/login" method="post"><label>Логин<input name="username" autocomplete="username" autocapitalize="none" minlength="3" maxlength="32" required></label>
+    <form id="login-form" class="form-panel" action="/api/admin/login" method="post"><input type="hidden" name="csrf_token" value="${escape(csrf)}"><label>Логин<input name="username" autocomplete="username" autocapitalize="none" minlength="3" maxlength="32" required></label>
     <label>Пароль<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
     <label>Код из приложения<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
     <button class="button" type="submit">Войти ${arrow}</button><p class="feedback" id="login-feedback" role="status" hidden></p><noscript><p>Для входа включите JavaScript.</p></noscript></form></section>`, true);

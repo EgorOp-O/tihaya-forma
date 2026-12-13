@@ -58,7 +58,19 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
       once(server, 'exit').then(() => { throw new Error(diagnostics || 'Server stopped before listening'); }),
     ]);
     const request = (path, params) => fetch(`${origin}${path}`, params);
-    const write = (method, body, headers = {}) => ({ method, body: JSON.stringify(body),
+    const formHeaders = async path => {
+      const response = await request(path);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      const cookie = response.headers.get('set-cookie');
+      assert.match(cookie, /HttpOnly; SameSite=Strict; Path=\//);
+      const markup = await response.text();
+      const [, csrf] = markup.match(/name="csrf_token" value="([A-Za-z0-9_-]{43})"/);
+      return { Cookie: cookie.split(';')[0], 'X-CSRF-Token': csrf };
+    };
+    const bookingForm = await formHeaders('/booking');
+    const loginForm = await formHeaders('/admin');
+    const write = (method, body, headers = bookingForm) => ({ method, body: JSON.stringify(body),
       headers: { Origin: origin, 'Content-Type': 'application/json', ...headers } });
 
     for (const path of ['/', '/workshops', '/studio', '/booking', '/privacy', '/admin']) {
@@ -89,9 +101,18 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     }
 
     const booking = { workshop: 'wheel', name: 'Посетитель', email: 'visitor@example.com', guests: 2, comment: 'Суббота', consent: true };
-    const wrongOrigin = await request('/api/bookings', write('POST', booking, { Origin: 'https://example.com' }));
+    const anotherForm = await formHeaders('/booking');
+    assert.equal((await request('/api/bookings', write('POST', booking, {}))).status, 403);
+    assert.equal((await request('/api/bookings', write('POST', booking, { Cookie: bookingForm.Cookie }))).status, 403);
+    assert.equal((await request('/api/bookings', write('POST', booking, { ...bookingForm, Cookie: anotherForm.Cookie }))).status, 403);
+    const revisited = await request('/booking?workshop=unknown-class', { headers: { Cookie: bookingForm.Cookie } });
+    assert.equal(revisited.headers.has('set-cookie'), false);
+    const markup = await revisited.text();
+    assert.ok(markup.includes(`value="${bookingForm['X-CSRF-Token']}"`));
+    assert.equal(markup.includes('unknown-class'), false);
+    const wrongOrigin = await request('/api/bookings', write('POST', booking, { ...bookingForm, Origin: 'https://example.com' }));
     assert.equal(wrongOrigin.status, 403);
-    const crossSite = await request('/api/bookings', write('POST', booking, { 'Sec-Fetch-Site': 'cross-site' }));
+    const crossSite = await request('/api/bookings', write('POST', booking, { ...bookingForm, 'Sec-Fetch-Site': 'cross-site' }));
     assert.equal(crossSite.status, 403);
     const preflight = await request('/api/bookings', { method: 'OPTIONS', headers: {
       Origin: 'https://example.com', 'Access-Control-Request-Method': 'POST',
@@ -101,8 +122,8 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal((await request('/api/bookings', write('POST', { ...booking, consent: false }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, name: 'Имя\u202e' }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, comment: 'x'.repeat(4100) }))).status, 413);
-    assert.equal((await request('/api/bookings', write('POST', booking, { 'Content-Type': 'text/plain' }))).status, 415);
-    const invalidJson = await request('/api/bookings', { method: 'POST', headers: { Origin: origin,
+    assert.equal((await request('/api/bookings', write('POST', booking, { ...bookingForm, 'Content-Type': 'text/plain' }))).status, 415);
+    const invalidJson = await request('/api/bookings', { method: 'POST', headers: { ...bookingForm, Origin: origin,
       'Content-Type': 'application/json' }, body: '{' });
     assert.equal(invalidJson.status, 400);
     const streamed = new ReadableStream({ start(controller) {
@@ -110,7 +131,7 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
       controller.close();
     } });
     assert.equal((await request('/api/bookings', { method: 'POST', duplex: 'half', body: streamed,
-      headers: { Origin: origin, 'Content-Type': 'application/json' } })).status, 413);
+      headers: { ...bookingForm, Origin: origin, 'Content-Type': 'application/json' } })).status, 413);
     const created = await request('/api/bookings', write('POST', booking));
     assert.equal(created.status, 201);
     const { id, status } = await created.json();
@@ -136,13 +157,17 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     const otp = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) });
     const code = otp.generate();
     const login = { username: 'test-admin', password: credentials.password, code };
-    assert.equal((await request('/api/admin/login', write('POST', { ...login, remember: true }))).status, 422);
-    assert.equal((await request('/api/admin/login', write('POST', { ...login, password: 'wrong-password' }))).status, 401);
-    const loggedIn = await request('/api/admin/login', write('POST', login));
+    assert.equal((await request('/api/admin/login', write('POST', login, {}))).status, 403);
+    assert.equal((await request('/api/admin/login', write('POST', login, {
+      ...loginForm, 'X-CSRF-Token': bookingForm['X-CSRF-Token'],
+    }))).status, 403);
+    assert.equal((await request('/api/admin/login', write('POST', { ...login, remember: true }, loginForm))).status, 422);
+    assert.equal((await request('/api/admin/login', write('POST', { ...login, password: 'wrong-password' }, loginForm))).status, 401);
+    const loggedIn = await request('/api/admin/login', write('POST', login, loginForm));
     assert.equal(loggedIn.status, 204);
     const rawCookie = loggedIn.headers.get('set-cookie');
     assert.match(rawCookie, /HttpOnly; SameSite=Strict; Path=\//);
-    assert.equal((await request('/api/admin/login', write('POST', login))).status, 401);
+    assert.equal((await request('/api/admin/login', write('POST', login, loginForm))).status, 401);
     const Cookie = rawCookie.split(';')[0];
     const direct = (await readFile(join(config.dataDir, 'studio.sqlite')));
     assert.equal(direct.includes(Buffer.from(Cookie.split('=')[1])), false);
@@ -233,6 +258,8 @@ test('production HTTPS exposes public pages and closes admin routes to other IPs
     assert.equal(page.status, 200);
     assert.match(page.protocol, /^TLSv1\.[23]$/);
     assert.match(page.headers['strict-transport-security'], /max-age=31536000/);
+    const booking = await request('/booking');
+    assert.match(booking.headers['set-cookie'][0], /^__Host-forma_booking_form=[^;]+; HttpOnly; SameSite=Strict; Path=\/; Max-Age=3600; Secure$/);
     assert.equal((await request('/admin')).status, 404);
     assert.equal((await request('/api/admin/bookings', { 'X-Forwarded-For': env.ADMIN_IP })).status, 404);
     assert.match(cookie(loadConfig(env), 'fixture'), /^__Host-forma_session=fixture; HttpOnly; SameSite=Strict; Path=\/; Max-Age=1800; Secure$/);
