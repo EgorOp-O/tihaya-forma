@@ -1,14 +1,21 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { createStorageKey, getOtpKey, provisionAdmin, usernameFormat } from './auth.js';
 import { loadConfig } from './config.js';
-import { insertBooking, openDatabase, transaction } from './db.js';
+import { createBackup, insertBooking, openDatabase, transaction } from './db.js';
 
-const [action, username] = process.argv.slice(2);
+const [action, argument] = process.argv.slice(2);
 let db;
 try {
   const config = loadConfig();
   if (action === 'key:create') {
     createStorageKey(config);
     console.log('Ключ сохранён в OTP_ENCRYPTION_KEY_FILE. Сделайте отдельную защищённую резервную копию.');
+  } else if (action === 'backup:create') {
+    if (!argument) throw new Error('Использование: npm run backup:create -- <абсолютный путь к каталогу копий>.');
+    if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
+    const path = await createBackup(config.dataDir, getOtpKey(config), argument);
+    console.log(`Резервная копия готова: ${path}`);
   } else if (action === 'seed') {
     if (config.production) throw new Error('Демонстрационные заявки доступны в локальном режиме.');
     const storage = openDatabase(config.dataDir, getOtpKey(config));
@@ -22,7 +29,8 @@ try {
       insertBooking(db, storage.contactsKey, { id, workshop, name, email, guests, comment, status, createdAt: Date.now() - i * 3600000 });
     }));
     console.log('Каталог и три демонстрационные заявки готовы.');
-  } else if (['admin:create', 'admin:reset'].includes(action) && usernameFormat.test(username ?? '')) {
+  } else if (['admin:create', 'admin:reset'].includes(action) && usernameFormat.test(argument ?? '')) {
+    const username = argument;
     if (!process.stdout.isTTY && config.production) throw new Error('Откройте доверенный интерактивный терминал.');
     const key = getOtpKey(config);
     ({ db } = openDatabase(config.dataDir, key));

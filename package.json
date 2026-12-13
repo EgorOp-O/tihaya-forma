@@ -8,6 +8,7 @@
     "start": "node --env-file-if-exists=.env src/server.js",
     "seed": "node --env-file-if-exists=.env src/manage.js seed",
     "key:create": "node --env-file-if-exists=.env src/manage.js key:create",
+    "backup:create": "node --env-file-if-exists=.env src/manage.js backup:create",
     "admin:create": "node --env-file-if-exists=.env src/manage.js admin:create",
     "admin:reset": "node --env-file-if-exists=.env src/manage.js admin:reset",
     "test": "node --test"

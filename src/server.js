@@ -316,7 +316,7 @@ async function handle(req, res) {
 
 const options = { maxHeaderSize: 8192, headersTimeout: 8000, requestTimeout: 12000, shouldUpgradeCallback: () => false,
   connectionsCheckingInterval: 1000, keepAliveTimeout: 3000 };
-const server = config.production ? https.createServer({ ...options, ...tls, minVersion: 'TLSv1.2', handshakeTimeout: 8000 },
+const server = config.production ? https.createServer({ ...options, ...tls, handshakeTimeout: 8000 },
   handle) : http.createServer(options, handle);
 server.maxRequestsPerSocket = 100;
 server.maxConnections = 256;

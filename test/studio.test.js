@@ -248,20 +248,28 @@ test('production HTTPS exposes public pages and closes admin routes to other IPs
   server.stderr.on('data', chunk => { diagnostics += chunk; });
   try {
     await Promise.race([once(server.stdout, 'data'), once(server, 'exit').then(() => { throw Error(diagnostics); })]);
-    const request = (path, headers) => new Promise((resolve, reject) => {
-      https.get(origin + path, { ca, headers, agent: false }, response => {
+    const request = (path, options = {}) => new Promise((resolve, reject) => {
+      https.get(origin + path, { ca, agent: false, ...options }, response => {
+        const protocol = response.socket.getProtocol();
+        const cipher = response.socket.getCipher().name;
         response.resume();
-        resolve({ status: response.statusCode, headers: response.headers, protocol: response.socket.getProtocol() });
+        resolve({ status: response.statusCode, headers: response.headers, protocol, cipher });
       }).once('error', reject);
     });
-    const page = await request('/');
+    const page = await request('/', { minVersion: 'TLSv1.3' });
     assert.equal(page.status, 200);
-    assert.match(page.protocol, /^TLSv1\.[23]$/);
+    assert.equal(page.protocol, 'TLSv1.3');
     assert.match(page.headers['strict-transport-security'], /max-age=31536000/);
+    const tls12 = { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' };
+    const compatible = await request('/', { ...tls12, ciphers: 'ECDHE-RSA-AES128-GCM-SHA256' });
+    assert.equal(compatible.status, 200);
+    assert.equal(compatible.protocol, 'TLSv1.2');
+    assert.equal(compatible.cipher, 'ECDHE-RSA-AES128-GCM-SHA256');
+    await assert.rejects(request('/', { ...tls12, ciphers: 'ECDHE-RSA-AES128-SHA256' }), /handshake failure/i);
     const booking = await request('/booking');
     assert.match(booking.headers['set-cookie'][0], /^__Host-forma_booking_form=[^;]+; HttpOnly; SameSite=Strict; Path=\/; Max-Age=3600; Secure$/);
     assert.equal((await request('/admin')).status, 404);
-    assert.equal((await request('/api/admin/bookings', { 'X-Forwarded-For': env.ADMIN_IP })).status, 404);
+    assert.equal((await request('/api/admin/bookings', { headers: { 'X-Forwarded-For': env.ADMIN_IP } })).status, 404);
     assert.match(cookie(loadConfig(env), 'fixture'), /^__Host-forma_session=fixture; HttpOnly; SameSite=Strict; Path=\/; Max-Age=1800; Secure$/);
   } finally {
     if (server.exitCode === null && server.signalCode === null) {

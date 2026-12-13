@@ -4,6 +4,13 @@ import { isIP } from 'node:net';
 import { assertPrivateLocation } from './config.js';
 import { privateFile } from './db.js';
 
+const ciphers = [
+  'TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256',
+  'ECDHE-ECDSA-AES128-GCM-SHA256', 'ECDHE-RSA-AES128-GCM-SHA256',
+  'ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-RSA-AES256-GCM-SHA384',
+  'ECDHE-ECDSA-CHACHA20-POLY1305', 'ECDHE-RSA-CHACHA20-POLY1305',
+].join(':');
+
 export function loadTls(config, now = Date.now()) {
   const keyPath = realpathSync(config.tlsKey);
   assertPrivateLocation(keyPath);
@@ -18,5 +25,5 @@ export function loadTls(config, now = Date.now()) {
   const matches = isIP(host) ? leaf.checkIP(host) : leaf.checkHost(host, { subject: 'never', partialWildcards: false });
   if (!matches) throw new Error('TLS-сертификат не соответствует APP_ORIGIN.');
   if (!leaf.checkPrivateKey(createPrivateKey(key))) throw new Error('TLS-ключ не соответствует сертификату.');
-  return { cert, key };
+  return { cert, key, minVersion: 'TLSv1.2', ciphers };
 }

@@ -1,8 +1,9 @@
-import { lstatSync, mkdirSync, openSync, closeSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, openSync, closeSync, renameSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { assertPrivateLocation } from './config.js';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { assertPrivateLocation, resolveStoragePath } from './config.js';
 import { bookingKey, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
 
 const workshops = [
@@ -73,17 +74,21 @@ export function privateFile(path) {
   checkWindowsAcl(path, false);
 }
 
+function checkDatabaseFiles(path) {
+  privateFile(path);
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    try { privateFile(path + suffix); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+
 export function openDatabase(dataDir, masterKey, { server = false } = {}) {
   const contactsKey = bookingKey(masterKey);
   privateDir(dataDir);
   const path = join(dataDir, 'studio.sqlite');
   try { closeSync(openSync(path, 'wx', 0o600)); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
-  privateFile(path);
-  for (const suffix of ['-journal', '-wal', '-shm']) {
-    try { privateFile(path + suffix); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-  }
+  checkDatabaseFiles(path);
   const db = new DatabaseSync(path, { timeout: 5000, defensive: true, allowExtension: false });
   try {
     db.exec(`
@@ -147,10 +152,60 @@ export function openDatabase(dataDir, masterKey, { server = false } = {}) {
   }
 }
 
+export async function createBackup(dataDir, masterKey, destination) {
+  if (!isAbsolute(destination)) throw new Error('Укажите абсолютный путь к каталогу резервных копий.');
+  const root = resolveStoragePath(destination);
+  const fromData = relative(resolveStoragePath(dataDir), root);
+  if (!isAbsolute(fromData) && fromData !== '..' && !fromData.startsWith('..' + sep)) {
+    throw new Error('Храните резервные копии за пределами каталога действующей базы.');
+  }
+  const sourcePath = join(dataDir, 'studio.sqlite');
+  checkDatabaseFiles(sourcePath);
+  privateDir(dataDir);
+  privateDir(destination);
+  const name = `snapshot-${new Date().toISOString().slice(0, 10)}-${randomUUID()}`;
+  const staging = join(root, `.${name}.partial`);
+  const snapshot = join(root, name);
+  const stagingFile = join(staging, 'studio.sqlite');
+  privateDir(staging);
+  try {
+    closeSync(openSync(stagingFile, 'wx', 0o600));
+    const source = new DatabaseSync(sourcePath, { readOnly: true, timeout: 5000, defensive: true, allowExtension: false });
+    try {
+      source.exec('PRAGMA trusted_schema = OFF');
+      const columns = source.prepare('PRAGMA table_info(bookings)').all();
+      if (!columns.some(column => column.name === 'contact_ciphertext') || columns.some(column => column.name === 'email')) {
+        throw new Error('Сначала завершите миграцию исходной базы на действующую схему.');
+      }
+      verifyStorageKey(source, masterKey, bookingKey(masterKey), { initialize: false });
+      await backup(source, stagingFile);
+    } finally {
+      source.close();
+    }
+
+    const { db } = openDatabase(staging, masterKey);
+    try {
+      db.exec('PRAGMA journal_mode = DELETE; DELETE FROM sessions');
+      const check = db.prepare('PRAGMA integrity_check').all();
+      if (check.length !== 1 || check[0].integrity_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) {
+        throw new Error('Резервная копия не прошла проверку целостности SQLite.');
+      }
+    } finally {
+      db.close();
+    }
+    renameSync(staging, snapshot);
+    return join(snapshot, 'studio.sqlite');
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 const verifierContext = 'tihaya-forma:storage-verifier:v1';
 
-function verifyStorageKey(db, masterKey, contactsKey) {
+function verifyStorageKey(db, masterKey, contactsKey, { initialize = true } = {}) {
   const verifier = db.prepare('SELECT ciphertext FROM key_verifier WHERE id = 1').get();
+  if (!verifier && !initialize) throw new Error('Сначала откройте исходную базу актуальной версией приложения.');
   const legacyAdmin = verifier ? null : db.prepare('SELECT username, otp_ciphertext FROM admins LIMIT 1').get();
   try {
     if (verifier && unseal(verifier.ciphertext, verifierContext, contactsKey) !== 'ready') throw new Error('Bad verifier');

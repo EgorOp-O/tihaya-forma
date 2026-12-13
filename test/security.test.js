@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createStorageKey, getOtpKey, provisionAdmin, reserveLoginAttempt } from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
-import { activeSession, changeStatus, insertBooking, insertPublicBooking, listBookings, openDatabase, privateDir, saveSession, transaction } from '../src/db.js';
+import { activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
+  openDatabase, privateDir, saveSession, transaction } from '../src/db.js';
 import { createBookingLimiter } from '../src/limits.js';
 import { bookingKey, seal, sessionKey, unseal } from '../src/secrets.js';
 
@@ -20,6 +21,47 @@ async function temporaryDirectory(t) {
 function localConfig(directory) {
   return loadConfig({ APP_MODE: 'local', APP_DATA_DIR: join(directory, 'storage') });
 }
+
+test('a verified backup restores encrypted bookings and history without carrying over active sessions', async t => {
+  const directory = await temporaryDirectory(t);
+  const config = localConfig(directory);
+  const master = getOtpKey(config);
+  const signingKey = sessionKey(master);
+  const { db, contactsKey } = openDatabase(config.dataDir, master);
+  const backups = join(directory, 'backups');
+  const username = 'backup-fixture';
+  const id = '1234567890abcdef';
+  const email = 'backup-fixture@example.invalid';
+  const login = { hash: 'fixture-session-hash', username, ip: '127.0.0.1', expiresAt: Date.now() + 1800000 };
+  try {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0');
+    await provisionAdmin(db, master, username, false);
+    insertBooking(db, contactsKey, { id, workshop: 'wheel', name: 'Пробная запись', email, guests: 1, comment: '' });
+    saveSession(db, signingKey, login);
+    assert.equal(changeStatus(db, signingKey, id, 'confirmed', 1, login, login.ip).version, 2);
+
+    await assert.rejects(createBackup(config.dataDir, master, join(config.dataDir, 'backups')), /за пределами/);
+    await assert.rejects(createBackup(config.dataDir, randomBytes(32), backups), /не соответствует базе/);
+    assert.deepEqual(await readdir(backups), []);
+    const file = await createBackup(config.dataDir, master, backups);
+    assert.equal((await readFile(file)).includes(Buffer.from(email)), false);
+    assert.ok(activeSession(db, signingKey, login.hash, login.ip));
+    const restored = openDatabase(dirname(file), master);
+    try {
+      const { bookings } = listBookings(restored.db, restored.contactsKey, 'confirmed', 1);
+      assert.equal(bookings.length, 1);
+      assert.equal(bookings[0].email, email);
+      assert.equal(bookings[0].version, 2);
+      assert.equal(restored.db.prepare('SELECT to_status FROM booking_history WHERE booking_id = ?').get(id).to_status, 'confirmed');
+      assert.equal(activeSession(restored.db, signingKey, login.hash, login.ip), null);
+      assert.deepEqual(await readdir(dirname(file)), ['studio.sqlite']);
+    } finally {
+      restored.db.close();
+    }
+  } finally {
+    db.close();
+  }
+});
 
 test('authenticated encryption rejects altered contacts and the wrong booking context', () => {
   const key = bookingKey(randomBytes(32));
