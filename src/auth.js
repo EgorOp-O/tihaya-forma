@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { Secret, TOTP } from 'otpauth';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
 import { activeSession, privateDir, privateFile, saveSession, transaction } from './db.js';
-import { adminIdentityKey, adminLookup, seal, unseal } from './secrets.js';
+import { adminIdentityKey, adminLookup, readServiceCredential, seal, unseal } from './secrets.js';
 import { windowsProtect } from './windows-secrets.js';
 
 const scryptAsync = promisify(scrypt);
@@ -83,9 +83,14 @@ export function getOtpKey(config) {
   if (config.otpKey) return config.otpKey;
   if (config.production) {
     validateStoragePath(config);
-    const path = realpathSync(config.otpKeyFile);
-    privateFile(path);
-    const encoded = readFileSync(path, 'utf8');
+    let encoded;
+    if (config.protectedCredentials) {
+      encoded = readServiceCredential(config.otpKeyFile).toString('utf8');
+    } else {
+      const path = realpathSync(config.otpKeyFile);
+      privateFile(path);
+      encoded = readFileSync(path, 'utf8');
+    }
     if (!/^[a-f0-9]{64}(?:\r?\n)?$/i.test(encoded)) throw new Error('В файле ключа ожидаются 64 hex-символа.');
     return Buffer.from(encoded.trim(), 'hex');
   }

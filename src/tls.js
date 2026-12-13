@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { assertPrivateLocation } from './config.js';
 import { privateFile } from './db.js';
+import { readServiceCredential } from './secrets.js';
 
 const ciphers = [
   'TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256', 'TLS_AES_128_GCM_SHA256',
@@ -12,11 +13,16 @@ const ciphers = [
 ].join(':');
 
 export function loadTls(config, now = Date.now()) {
-  const keyPath = realpathSync(config.tlsKey);
-  assertPrivateLocation(keyPath);
-  privateFile(keyPath);
+  let key;
+  if (config.protectedCredentials) {
+    key = readServiceCredential(config.tlsKey);
+  } else {
+    const keyPath = realpathSync(config.tlsKey);
+    assertPrivateLocation(keyPath);
+    privateFile(keyPath);
+    key = readFileSync(keyPath);
+  }
   const cert = readFileSync(config.tlsCert);
-  const key = readFileSync(keyPath);
   const leaf = new X509Certificate(cert);
   if (!(leaf.validFromDate.getTime() <= now && now < leaf.validToDate.getTime())) {
     throw new Error('Проверьте срок действия TLS-сертификата и системное время.');

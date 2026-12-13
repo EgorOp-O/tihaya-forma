@@ -1,4 +1,18 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+export function readServiceCredential(path) {
+  const resolved = realpathSync(path);
+  const info = lstatSync(path);
+  const mode = info.mode & 0o777;
+  // The system manager may grant the service user read access through a named ACL.
+  if (dirname(dirname(resolved)) !== '/run/credentials' || !info.isFile() || info.nlink !== 1
+    || ![0, process.geteuid?.()].includes(info.uid) || ![0o400, 0o440].includes(mode)) {
+    throw new Error('Проверьте каталог и права учётных данных systemd.');
+  }
+  return readFileSync(resolved);
+}
 
 export function bookingKey(masterKey) {
   return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:booking-contacts:v1', 32));
