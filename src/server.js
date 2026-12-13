@@ -3,7 +3,7 @@ import https from 'node:https';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
-import { canonicalIp, loadConfig } from './config.js';
+import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
 import { cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
   reserveLoginAttempt, usernameFormat } from './auth.js';
@@ -13,6 +13,7 @@ import { loadTls } from './tls.js';
 import * as views from './views.js';
 
 const config = loadConfig();
+requireUnprivileged(config);
 const tls = config.production ? loadTls(config) : null;
 const otpKey = getOtpKey(config);
 const { db, contactsKey } = openDatabase(config.dataDir, otpKey, { server: true });
@@ -138,8 +139,8 @@ function inputError(message = 'Проверьте поля формы.') {
   return new RequestError(422, message);
 }
 
-function audit(event) {
-  console.info(JSON.stringify({ event, at: new Date().toISOString() }));
+function audit(event, details = {}) {
+  console.info(JSON.stringify({ event, at: new Date().toISOString(), ...details }));
 }
 
 function bookingFields(body) {
@@ -241,6 +242,7 @@ async function adminApi(req, res, path, query, ip) {
     if (result.error === 401) throw new RequestError(401, 'Войдите в панель администратора.');
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
+    audit('admin_booking_status_changed', { actor: session.username, bookingId: result.id, status: result.status, version: result.version });
     return json(res, 200, result);
   }
   throw new RequestError(404, 'Ресурс не найден.');
@@ -322,6 +324,16 @@ server.maxRequestsPerSocket = 100;
 server.maxConnections = 256;
 server.setTimeout(15000, socket => socket.destroy());
 server.on('checkContinue', (_req, res) => res.writeHead(417, { Connection: 'close' }).end());
+if (config.production && process.platform !== 'win32') {
+  process.on('SIGHUP', () => {
+    try {
+      server.setSecureContext(loadTls(config));
+      audit('tls_certificate_reloaded');
+    } catch {
+      audit('tls_certificate_reload_failed');
+    }
+  });
+}
 server.listen(config.port, config.bind, () => console.log(`Тихая форма: ${config.origin.origin}`));
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, () => server.close(() => db.close()));

@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Secret, TOTP } from 'otpauth';
-import { canonicalIp, loadConfig } from '../src/config.js';
+import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
 import { loadTls } from '../src/tls.js';
@@ -35,7 +35,11 @@ test('admin IP is an exact canonical address and production rejects unsafe confi
   const production = { APP_MODE: 'production', APP_ORIGIN: 'https://studio.example.com',
     TLS_CERT_FILE: 'cert', TLS_KEY_FILE: 'key', OTP_ENCRYPTION_KEY: 'aa'.repeat(32) };
   assert.throws(() => loadConfig({ ...production, ADMIN_IP: '::ffff:127.0.0.1' }));
-  assert.equal(loadConfig({ ...production, ADMIN_IP: '203.0.113.2' }).adminIp, '203.0.113.2');
+  const config = loadConfig({ ...production, ADMIN_IP: '203.0.113.2' });
+  assert.equal(config.adminIp, '203.0.113.2');
+  assert.throws(() => requireUnprivileged(config, 0), /непривилегированной/);
+  assert.doesNotThrow(() => requireUnprivileged(config, 1000));
+  assert.doesNotThrow(() => requireUnprivileged(loadConfig({}), 0));
 });
 
 test('visitor booking to authenticated admin status change', { timeout: 30000 }, async t => {
@@ -51,7 +55,9 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
 
   const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
   let diagnostics = '';
+  let auditOutput = '';
   server.stderr.on('data', chunk => { diagnostics += chunk; });
+  server.stdout.on('data', chunk => { auditOutput += chunk; });
   try {
     await Promise.race([
       once(server.stdout, 'data'),
@@ -204,6 +210,15 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal((await request('/api/admin/logout', write('POST', undefined, antiCsrf))).status, 204);
     assert.equal((await request('/api/admin/bookings', { headers: { Cookie } })).status, 401);
     assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 401);
+    const auditEntries = auditOutput.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+    const statusChange = auditEntries.filter(entry => entry.event === 'admin_booking_status_changed');
+    assert.equal(statusChange.length, 1);
+    assert.equal(statusChange[0].actor, 'test-admin');
+    assert.equal(statusChange[0].bookingId, id);
+    assert.equal(statusChange[0].status, 'confirmed');
+    for (const secret of [booking.email, credentials.password, credentials.otpSecret, Cookie, csrf]) {
+      assert.equal(auditOutput.includes(secret), false);
+    }
     assert.equal(diagnostics, '');
   } finally {
     if (server.exitCode === null && server.signalCode === null) {

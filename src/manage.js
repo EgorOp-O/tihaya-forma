@@ -1,13 +1,14 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createStorageKey, getOtpKey, provisionAdmin, usernameFormat } from './auth.js';
-import { loadConfig } from './config.js';
+import { loadConfig, requireUnprivileged } from './config.js';
 import { createBackup, insertBooking, openDatabase, transaction } from './db.js';
 
 const [action, argument] = process.argv.slice(2);
 let db;
 try {
   const config = loadConfig();
+  requireUnprivileged(config);
   if (action === 'key:create') {
     createStorageKey(config);
     console.log('Ключ сохранён в OTP_ENCRYPTION_KEY_FILE. Сделайте отдельную защищённую резервную копию.');

@@ -34,6 +34,12 @@ export function canonicalIp(value) {
   return [high >> 8, high & 255, low >> 8, low & 255].join('.');
 }
 
+export function requireUnprivileged(config, uid = process.geteuid?.()) {
+  if (config.production && uid === 0) {
+    throw new Error('Запускайте приложение и команды управления в production под непривилегированной учётной записью.');
+  }
+}
+
 export function loadConfig(env = process.env) {
   const mode = env.APP_MODE ?? 'local';
   if (!['local', 'production'].includes(mode)) throw new Error('Проверьте APP_MODE.');
