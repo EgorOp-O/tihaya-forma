@@ -333,6 +333,8 @@ test('production HTTPS exposes public pages and closes admin routes to other IPs
     // Docker can place the checkout below /root. The disposable release can be traversed by nobody.
     await chmod(directory, 0o755);
     await chmod(cwd, 0o755);
+    await chmod(cert, 0o644);
+    await chmod(publicFile, 0o644);
     for (const entry of await readdir(cwd, { recursive: true, withFileTypes: true })) {
       if (entry.isDirectory()) await chmod(join(entry.parentPath, entry.name), 0o755);
     }

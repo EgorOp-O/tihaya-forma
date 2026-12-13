@@ -72,6 +72,7 @@ test "$(admin_response --interface 192.0.2.2 --cert "$fixtures/allowed.pem" --ke
 
 pid="$(systemctl show -p MainPID --value tihaya-forma.service)"
 test "$(systemctl show -p MemorySwapMax --value tihaya-forma.service)" = 0
+test "$(systemctl show -p LimitNOFILE --value tihaya-forma.service)" = 4096
 systemctl show -p SystemCallFilter --value tihaya-forma.service | grep -qw connect
 sudo awk '/^Seccomp:/ {filter = $2} END {exit !(filter == 2)}' "/proc/$pid/status"
 sudo awk '/^Uid:/ { user = $2 } /^NoNewPrivs:/ { locked = $2 } END { exit !(user > 0 && locked == 1) }' "/proc/$pid/status"
