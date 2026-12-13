@@ -1,0 +1,10 @@
+[Unit]
+Description=Tihaya Forma backup every 12 hours
+
+[Timer]
+OnCalendar=*-*-* 02,14:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

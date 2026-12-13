@@ -1,20 +1,22 @@
 import http from 'node:http';
 import https from 'node:https';
-import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
-import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, releaseContact, statuses } from './db.js';
+import { activeSession, changeStatus, holdStorageLease, insertPublicBooking, listBookings, listWorkshops, openDatabase, releaseContact, statuses } from './db.js';
 import { loadRecipient } from './contacts.js';
-import { cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
-  readAdminName, reserveLoginAttempt, usernameFormat } from './auth.js';
-import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from './limits.js';
-import { sessionKey } from './secrets.js';
-import { adminClientAllowed, loadTls } from './tls.js';
+import { changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
+  otpFormat, readAdminName, recoveryFormat, reserveLoginAttempt, usernameFormat } from './auth.js';
+import { createBookingLimiter, createConnectionLimiter, createRateLimiter, networkKey } from './limits.js';
+import { scopedRef, sessionKey } from './secrets.js';
+import { loadTls } from './tls.js';
+import { clientIdentity } from './proxy.js';
 import * as views from './views.js';
 
 const config = loadConfig();
 requireUnprivileged(config);
+const lease = holdStorageLease(config.dataDir);
 const tls = config.production ? loadTls(config) : null;
 const otpKey = getOtpKey(config);
 const { db, vault } = await openDatabase(config.dataDir, otpKey, { server: true, recipient: loadRecipient(config) });
@@ -25,24 +27,29 @@ const assets = new Map([
   ['style.css', 'text/css; charset=utf-8'], ['app.js', 'text/javascript; charset=utf-8'],
   ['favicon.png', 'image/png'], ['hero.webp', 'image/webp'], ['wheel.webp', 'image/webp'],
   ['handbuilding.webp', 'image/webp'], ['glazing.webp', 'image/webp'],
-].map(([file, type]) => [`/assets/${file}`, { type, body: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
+].map(([file, type]) => {
+  const url = new URL(`../public/${file}`, import.meta.url);
+  const body = readFileSync(url);
+  return [`/assets/${file}`, { type, body, etag: '"' + createHash('sha256').update(body).digest('base64url') + '"',
+    modified: Math.floor(statSync(url).mtimeMs / 1000) * 1000 }];
+}));
+assets.set('/favicon.ico', assets.get('/assets/favicon.png'));
 
 const csp = [
   "default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self'", "connect-src 'self'",
   "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "worker-src 'none'",
+  "object-src 'none'", "frame-src 'none'", "media-src 'none'", "manifest-src 'self'",
   "require-trusted-types-for 'script'", "trusted-types 'none'",
 ].join('; ');
-const proxyHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
 const bookingId = /^[a-f0-9]{16}$/;
 const takeBookingAttempt = createBookingLimiter();
 const takePublicRequest = createRateLimiter({ interval: 10000, maxTotal: 1200, perNetwork: 120 });
 const takeAdminRequest = createRateLimiter({ interval: 10000, maxTotal: 120, perNetwork: 120 });
-const takeConnection = createRateLimiter({ interval: 1000, maxTotal: 120, perNetwork: 24 });
-const takeAdminConnection = createRateLimiter({ interval: 1000, maxTotal: 24, perNetwork: 24 });
-const trackConnection = createConnectionLimiter(24);
-const trackAdminConnection = createConnectionLimiter(24);
+const takeConnection = createRateLimiter({ interval: 1000, maxTotal: 240, perNetwork: config.peerConnections });
+const takeAdminConnection = createRateLimiter({ interval: 1000, maxTotal: 120, perNetwork: config.peerConnections });
+const trackConnection = createConnectionLimiter(config.peerConnections);
+const trackAdminConnection = createConnectionLimiter(config.peerConnections);
 let verifyingPassword = false;
-let nextLoginLimitLog = 0;
 const limitEvents = {};
 
 class RequestError extends Error {
@@ -66,8 +73,8 @@ function html(res, status, value) {
 }
 
 function requireMethod(req, res, method) {
-  if (req.method === method) return;
-  res.setHeader('Allow', method);
+  if (req.method === method || (method === 'GET' && req.method === 'HEAD')) return;
+  res.setHeader('Allow', method === 'GET' ? 'GET, HEAD' : method);
   throw new RequestError(405, 'Метод не поддерживается.');
 }
 
@@ -136,8 +143,9 @@ async function readJson(req, res, allowedFields) {
   return body;
 }
 
-function enforceQuota(res, retryAfter, message = 'Слишком много запросов. Попробуйте позже.') {
+function enforceQuota(res, retryAfter, message = 'Слишком много запросов. Попробуйте позже.', event = 'rate_limit') {
   if (retryAfter > 0) {
+    res.limitEvent = event;
     res.setHeader('Retry-After', String(retryAfter));
     throw new RequestError(429, message);
   }
@@ -164,7 +172,8 @@ if (config.production) {
 }
 
 function bookingFields(body) {
-  const { workshop, name, email, guests, comment = '', consent } = body;
+  const { workshop, name, email, guests, comment = '', consent, website = '' } = body;
+  if (website !== '') throw inputError();
   if (typeof workshop !== 'string' || !/^[a-z-]{1,40}$/.test(workshop)
     || !db.prepare('SELECT 1 FROM workshops WHERE slug = ?').get(workshop)) throw inputError('Выберите мастер-класс.');
   if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80 || /[\p{Cc}\p{Bidi_Control}]/u.test(name)) throw inputError('Укажите имя от 2 до 80 символов.');
@@ -189,11 +198,12 @@ async function publicApi(req, res, path, ip) {
     const requestRetry = takeBookingAttempt(ip);
     if (requestRetry && config.production) countLimitEvent('booking_requests');
     enforceQuota(res, requestRetry);
-    const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent']));
+    const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent', 'website']));
     const id = randomBytes(8).toString('hex');
-    const storageRetry = await insertPublicBooking(db, vault, { id, ...fields });
+    const source = scopedRef(vault.trafficKey, 'booking-source', networkKey(ip));
+    const storageRetry = await insertPublicBooking(db, vault, { id, ...fields }, Date.now(), source);
     if (storageRetry && config.production) countLimitEvent('booking_capacity');
-    enforceQuota(res, storageRetry);
+    enforceQuota(res, storageRetry, undefined, 'booking_capacity');
     return json(res, 201, { id, status: 'new' });
   }
   throw new RequestError(404, 'Ресурс не найден.');
@@ -205,26 +215,25 @@ async function adminApi(req, res, path, query, ip) {
     requireFormToken(req, 'login');
     const { username, password, code } = await readJson(req, res, ['username', 'password', 'code']);
     if (typeof username !== 'string' || !usernameFormat.test(username) || typeof password !== 'string'
-      || password.length < 1 || password.length > 128 || typeof code !== 'string' || !/^[0-9]{6}$/.test(code)) throw inputError();
+      || password.length < 1 || password.length > 128 || typeof code !== 'string'
+      || !(otpFormat.test(code) || recoveryFormat.test(code))) throw inputError();
     if (verifyingPassword) {
       res.setHeader('Retry-After', '2');
       throw new RequestError(429, 'Проверка уже выполняется. Попробуйте ещё раз.');
     }
-    const now = Date.now();
-    const retryAfter = reserveLoginAttempt(db, now);
-    if (retryAfter && now >= nextLoginLimitLog) {
-      audit('admin_login_rate_limited');
-      nextLoginLimitLog = now + retryAfter * 1000;
-    }
-    enforceQuota(res, retryAfter, 'Слишком много попыток входа. Попробуйте позже.');
+    const usernameRef = scopedRef(vault.trafficKey, 'login-user', username);
+    const source = scopedRef(vault.trafficKey, 'login-source', networkKey(ip));
+    const retryAfter = reserveLoginAttempt(db, source, usernameRef);
+    if (retryAfter) audit('admin_login_rate_limited', { usernameRef });
+    enforceQuota(res, retryAfter, 'Слишком много попыток входа. Попробуйте позже.', 'admin_login');
     verifyingPassword = true;
     try {
-      const token = await login(db, otpKey, sessionIntegrityKey, ip, { username, password, code });
+      const token = await login(db, otpKey, sessionIntegrityKey, ip, { username, password, code }, vault.trafficKey);
       if (!token) {
-        audit('admin_login_failed');
+        audit('admin_login_failed', { usernameRef });
         throw new RequestError(401, 'Неверный логин, пароль или код.');
       }
-      audit('admin_login_succeeded');
+      audit('admin_login_succeeded', { usernameRef });
       res.setHeader('Set-Cookie', cookie(config, token));
       return res.writeHead(204).end();
     } finally {
@@ -233,18 +242,46 @@ async function adminApi(req, res, path, query, ip) {
   }
   const session = currentSession(db, sessionIntegrityKey, config, req, ip);
   if (!session) throw new RequestError(401, 'Войдите в панель администратора.');
+  if (path === '/api/admin/password') {
+    requireMethod(req, res, 'POST');
+    requireCsrf(req, session);
+    const { password, newPassword, code } = await readJson(req, res, ['password', 'newPassword', 'code']);
+    if (typeof password !== 'string' || password.length < 1 || password.length > 128 ||
+        typeof newPassword !== 'string' || newPassword.length < 16 || newPassword.length > 128 ||
+        newPassword === password || typeof code !== 'string' || !otpFormat.test(code)) throw inputError();
+    if (verifyingPassword) enforceQuota(res, 2);
+    const name = readAdminName(db, otpKey, session.username);
+    const ref = scopedRef(vault.trafficKey, 'login-user', name);
+    const source = scopedRef(vault.trafficKey, 'login-source', networkKey(ip));
+    enforceQuota(res, reserveLoginAttempt(db, source, ref), undefined, 'admin_password');
+    verifyingPassword = true;
+    try {
+      if (!(await changeAdminPassword(db, otpKey, sessionIntegrityKey, session, ip, { password, newPassword, code }))) {
+        audit('admin_password_change_failed', { usernameRef: ref });
+        throw new RequestError(403, 'Проверьте текущий пароль и новый код из приложения.');
+      }
+    } finally { verifyingPassword = false; }
+    audit('admin_password_changed', { usernameRef: ref });
+    clearAdminBrowser(res);
+    return res.writeHead(204).end();
+  }
   if (path === '/api/admin/session') {
     requireMethod(req, res, 'GET');
     return json(res, 200, { username: readAdminName(db, otpKey, session.username), csrf: session.csrf,
       remainingMs: Math.max(0, session.idleUntil - Date.now()) });
   }
-  if (path === '/api/admin/logout') {
+  if (path === '/api/admin/logout' || path === '/api/admin/sessions/revoke') {
     requireMethod(req, res, 'POST');
     requireCsrf(req, session);
     requireEmptyBody(req);
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.hash);
-    audit('admin_logout');
-    res.setHeader('Set-Cookie', cookie(config, ''));
+    if (path.endsWith('/revoke')) {
+      db.prepare('DELETE FROM sessions WHERE username = ?').run(session.username);
+      audit('admin_sessions_revoked', { actorRef: session.username });
+    } else {
+      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.hash);
+      audit('admin_logout');
+    }
+    clearAdminBrowser(res);
     return res.writeHead(204).end();
   }
   if (path === '/api/admin/bookings') {
@@ -284,44 +321,108 @@ async function adminApi(req, res, path, query, ip) {
   throw new RequestError(404, 'Ресурс не найден.');
 }
 
+function clearAdminBrowser(res) {
+  res.setHeader('Clear-Site-Data', '"cache", "cookies", "storage"');
+  res.setHeader('Set-Cookie', cookie(config, ''));
+}
+
 const pages = new Map([
   ['/', () => views.home(listWorkshops(db))], ['/workshops', () => views.catalog(listWorkshops(db))],
   ['/studio', views.studio], ['/privacy', views.privacy],
 ]);
 
+const utilities = new Set(['/healthz', '/robots.txt', '/.well-known/security.txt']);
+const methods = new Map([
+  ['/api/workshops', 'GET, HEAD'], ['/api/bookings', 'POST'], ['/api/admin/login', 'POST'],
+  ['/api/admin/session', 'GET, HEAD'], ['/api/admin/logout', 'POST'], ['/api/admin/bookings', 'GET, HEAD'],
+  ['/api/admin/password', 'POST'], ['/api/admin/sessions/revoke', 'POST'],
+]);
+
+function routeMethods(path) {
+  if (methods.has(path)) return methods.get(path);
+  if (/^\/api\/admin\/bookings\/[a-f0-9]{16}$/.test(path)) return 'PATCH';
+  if (/^\/api\/admin\/bookings\/[a-f0-9]{16}\/contact$/.test(path)) return 'POST';
+  if (pages.has(path) || assets.has(path) || utilities.has(path) || path === '/admin' || path === '/booking') return 'GET, HEAD';
+  return null;
+}
+
+function publicUtility(res, path) {
+  if (path === '/healthz') {
+    try {
+      if (!db.prepare('SELECT 1 FROM key_verifier WHERE id = 1').get()) throw new Error('Storage unavailable');
+      return json(res, 200, { status: 'ok' });
+    } catch { return json(res, 503, { status: 'unavailable' }); }
+  }
+  const body = path === '/robots.txt' ? 'User-agent: *\nDisallow: /admin\nDisallow: /api/admin/\n'
+    : `Contact: ${config.securityContact}\nExpires: ${new Date(Date.now() + 30 * 86400000).toISOString()}\nCanonical: ${config.origin.origin}/.well-known/security.txt\nPreferred-Languages: ru, en\n`;
+  return send(res, 200, 'text/plain; charset=utf-8', body);
+}
+
+function sendAsset(req, res, asset) {
+  res.setHeader('Cache-Control', asset.type.startsWith('image/') ? 'public, max-age=3600' : 'no-cache');
+  res.setHeader('ETag', asset.etag);
+  res.setHeader('Last-Modified', new Date(asset.modified).toUTCString());
+  const etags = req.headers['if-none-match'];
+  const fresh = etags !== undefined
+    ? etags.split(',').some(tag => ['*', asset.etag].includes(tag.trim().replace(/^W\//, '')))
+    : asset.modified <= Date.parse(req.headers['if-modified-since']);
+  if (fresh) return res.writeHead(304).end();
+  return send(res, 200, asset.type, asset.body);
+}
+
+function reportError(error, requestId) {
+  console.error(JSON.stringify({ event: 'server_error', requestId, code: error?.code ?? error?.name,
+    stack: String(error?.stack ?? '').split('\n').filter(line => /^\s+at /.test(line)).slice(0, 12) }));
+}
+
 async function handle(req, res) {
+  const requestId = randomUUID();
+  const start = performance.now();
+  res.setHeader('X-Request-Id', requestId);
   res.setHeader('Content-Security-Policy', csp);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('X-XSS-Protection', '0');
+  res.setHeader('Origin-Agent-Cluster', '?1');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cache-Control', 'no-store');
-  if (config.production) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  if (config.production) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains' + (config.hstsPreload ? '; preload' : ''));
   const target = req.url ?? '';
   const index = target.indexOf('?');
-  const path = index < 0 ? target : target.slice(0, index);
+  const rawPath = index < 0 ? target : target.slice(0, index);
+  const path = rawPath.length > 1 ? rawPath.replace(/\/$/, '') : rawPath;
+  const allow = routeMethods(path);
   const api = path.startsWith('/api/');
+  if (config.production) res.once('finish', () => audit('access', { requestId, method: req.method,
+    path: allow ? path.replace(/\/[a-f0-9]{16}(?=\/|$)/, '/{id}') : '(unknown)',
+    status: res.statusCode, ms: Math.round(performance.now() - start), limit: res.limitEvent }));
   try {
-    const ip = canonicalIp(req.socket.remoteAddress);
-    if (!ip) throw new RequestError(403, 'Доступ запрещён.');
     const adminPath = path === '/admin' || path === '/api/admin' || path.startsWith('/api/admin/');
-    const allowedAdmin = adminPath && ip === config.adminIp && !proxyHeaders.some(name => name in req.headers)
-      && adminClientAllowed(config, req.socket);
+    const identity = clientIdentity(config, req);
+    if (!identity) throw new RequestError(adminPath ? 404 : 403, 'Доступ запрещён.');
+    const { ip } = identity;
+    const allowedAdmin = adminPath && config.adminAddressAllowed(ip) && identity.adminTransport();
     if (config.production) {
       const retryAfter = (allowedAdmin ? takeAdminRequest : takePublicRequest)(ip);
       if (retryAfter) countLimitEvent(allowedAdmin ? 'admin_requests' : 'public_requests');
       enforceQuota(res, retryAfter);
     }
     if (req.headersDistinct.host?.length !== 1 || req.headers.host !== config.origin.host) throw new RequestError(421, 'Адрес сервера не совпадает.');
-    if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(path) || path.startsWith('//')) throw new RequestError(404, 'Ресурс не найден.');
+    if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(rawPath) || rawPath.startsWith('//')
+      || /[^\x21-\x7e]/.test(target)) throw new RequestError(404, 'Ресурс не найден.');
     const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
     if (adminPath && !allowedAdmin) {
       throw new RequestError(404, 'Ресурс не найден.');
     }
     if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
-    if (['GET', 'HEAD'].includes(req.method)) requireEmptyBody(req);
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
+    if (allow && path !== rawPath) return res.writeHead(308, { Location: path + (index < 0 ? '' : target.slice(index)) }).end();
+    if (allow && req.method === 'OPTIONS') return res.writeHead(204, { Allow: allow }).end();
     if (adminPath && api) return await adminApi(req, res, path, query, ip);
     if (api) return await publicApi(req, res, path, ip);
     if (!['GET', 'HEAD'].includes(req.method)) {
@@ -337,11 +438,9 @@ async function handle(req, res) {
       const csrf = issueFormToken(sessionIntegrityKey, config, req, res, 'booking');
       return html(res, 200, views.booking(listWorkshops(db), query.get('workshop'), csrf));
     }
+    if (utilities.has(path)) return publicUtility(res, path);
     const asset = assets.get(path);
-    if (asset) {
-      res.setHeader('Cache-Control', asset.type.startsWith('image/') ? 'public, max-age=3600' : 'no-cache');
-      return send(res, 200, asset.type, asset.body);
-    }
+    if (asset) return sendAsset(req, res, asset);
     const render = pages.get(path);
     if (render) return html(res, 200, render(query));
     return html(res, 404, views.notFound());
@@ -350,7 +449,7 @@ async function handle(req, res) {
     const sqliteCode = error.code === 'ERR_SQLITE_ERROR' ? error.errcode & 0xff : 0;
     const unavailable = [5, 6, 13].includes(sqliteCode);
     const status = error instanceof RequestError ? error.status : unavailable ? 503 : 500;
-    if (status === 500) console.error(`Ошибка обработки запроса: ${error.code ?? error.name}`);
+    if (status === 500) reportError(error, requestId);
     if (sqliteCode === 13 && config.production) countLimitEvent('storage_full');
     if (unavailable) res.setHeader('Retry-After', sqliteCode === 13 ? '60' : '1');
     const message = error instanceof RequestError ? error.message : unavailable ? 'Хранилище временно недоступно. Попробуйте позже.' : 'Внутренняя ошибка сервера.';
@@ -366,13 +465,27 @@ const options = { maxHeaderSize: 8192, headersTimeout: 8000, requestTimeout: 120
 const server = config.production ? https.createServer({ ...options, ...tls, handshakeTimeout: 8000 },
   handle) : http.createServer(options, handle);
 server.maxRequestsPerSocket = 100;
-server.maxConnections = 256;
+server.maxConnections = config.maxConnections;
 server.setTimeout(15000, socket => socket.destroy());
 server.on('checkContinue', (_req, res) => res.writeHead(417, { Connection: 'close' }).end());
+server.on('clientError', (error, socket) => {
+  if (!socket.writable || error.code === 'ECONNRESET') return socket.destroy();
+  const status = error.code === 'HPE_HEADER_OVERFLOW' ? '431 Request Header Fields Too Large' : '400 Bad Request';
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+});
+server.on('error', error => {
+  reportError(error);
+  process.exitCode = 1;
+  server.close(closeStorage);
+});
+process.on('unhandledRejection', error => {
+  reportError(error);
+  process.exit(1);
+});
 if (config.production) {
   server.on('connection', socket => {
     const ip = canonicalIp(socket.remoteAddress);
-    const adminPeer = ip === config.adminIp;
+    const adminPeer = config.adminAddressAllowed(ip) || config.trustedProxy(ip);
     if (!ip || (adminPeer ? takeAdminConnection : takeConnection)(ip)) {
       countLimitEvent('connection_rate');
       socket.destroy();
@@ -398,6 +511,10 @@ if (config.production && process.platform !== 'win32') {
   });
 }
 server.listen(config.port, config.bind, () => console.log(`Тихая форма: ${config.origin.origin}`));
+function closeStorage() {
+  db.close();
+  lease.close();
+}
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.once(signal, () => server.close(() => db.close()));
+  process.once(signal, () => server.close(closeStorage));
 }

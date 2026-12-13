@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply the Tihaya Forma retention policy daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

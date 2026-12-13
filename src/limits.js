@@ -1,4 +1,4 @@
-function networkKey(ip) {
+export function networkKey(ip) {
   if (!ip.includes(':')) return ip;
   const [left, right] = ip.split('::');
   const head = left ? left.split(':') : [];

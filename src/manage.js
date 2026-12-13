@@ -1,24 +1,47 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { createStorageKey, getOtpKey, provisionAdmin, usernameFormat } from './auth.js';
-import { loadConfig, requireUnprivileged } from './config.js';
+import { createStorageKey, getOtpKey, provisionAdmin, rotateStorageKey, usernameFormat } from './auth.js';
+import { assertPrivateLocation, loadConfig, requireUnprivileged } from './config.js';
 import { encryptForRecipient, loadRecipient } from './contacts.js';
-import { createBackup, insertBooking, openDatabase, transaction } from './db.js';
+import { createBackup, exportBookings, holdStorageLease, insertBooking, openDatabase, privateDir, purgeBookings, transaction } from './db.js';
 
-const [action, argument] = process.argv.slice(2);
+const [action, argument, value] = process.argv.slice(2);
 let db;
+let lease;
 try {
   const config = loadConfig();
   requireUnprivileged(config);
+  if (action !== 'key:create') lease = holdStorageLease(config.dataDir, action === 'key:rotate');
   if (action === 'key:create') {
     createStorageKey(config);
     console.log('Ключ сохранён в OTP_ENCRYPTION_KEY_FILE. Сделайте отдельную защищённую резервную копию.');
+  } else if (action === 'key:rotate') {
+    if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
+    await rotateStorageKey(config, loadRecipient(config));
+    console.log('Ключ базы обновлён. Активные сессии отозваны.');
   } else if (action === 'backup:create') {
     if (!argument) throw new Error('Использование: npm run backup:create -- <абсолютный путь к каталогу копий>.');
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
     const path = await createBackup(config.dataDir, getOtpKey(config), argument, loadRecipient(config));
     console.log(`Резервная копия готова: ${path}`);
+  } else if (action === 'bookings:purge' || action === 'bookings:export') {
+    if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
+    const storage = await openDatabase(config.dataDir, getOtpKey(config), { recipient: loadRecipient(config) });
+    db = storage.db;
+    if (action === 'bookings:purge') {
+      if (argument !== '--days' || !/^[1-9]\d{0,3}$/.test(value ?? '')) {
+        throw new Error('Укажите срок хранения в полных днях, например bookings:purge --days 90.');
+      }
+      const removed = purgeBookings(db, storage.vault, Date.now() - Number(value) * 86400000);
+      console.log(JSON.stringify({ event: 'bookings_purged', removed }));
+    } else {
+      if (!argument || !isAbsolute(argument)) throw new Error('Укажите абсолютный путь к новому файлу экспорта.');
+      assertPrivateLocation(argument);
+      privateDir(dirname(argument));
+      writeFileSync(argument, JSON.stringify(exportBookings(db, storage.vault)) + '\n', { flag: 'wx', mode: 0o600 });
+      console.log('Экспорт заявок готов. Контактные данные оставлены в зашифрованном виде.');
+    }
   } else if (action === 'seed') {
     if (config.production) throw new Error('Демонстрационные заявки доступны в локальном режиме.');
     const recipient = loadRecipient(config);
@@ -46,10 +69,14 @@ try {
     }
     if (!usernameFormat.test(username ?? '')) throw new Error('Логин должен содержать от 3 до 32 строчных латинских букв, цифр, _ или -.');
     const key = getOtpKey(config);
-    ({ db } = await openDatabase(config.dataDir, key, { recipient: loadRecipient(config) }));
-    const credentials = await provisionAdmin(db, key, username, action === 'admin:reset');
+    const storage = await openDatabase(config.dataDir, key, { recipient: loadRecipient(config) });
+    db = storage.db;
+    const reset = action === 'admin:reset';
+    const credentials = await provisionAdmin(db, key, username, reset, storage.vault.trafficKey);
+    if (reset) console.error(JSON.stringify({ event: 'admin_reset', at: new Date().toISOString() }));
     console.log(`Логин: ${username}\nПароль: ${credentials.password}\nКлюч TOTP (Base32): ${credentials.otpSecret}`);
     console.log('В приложении-аутентификаторе добавьте ключ вручную: 6 цифр, SHA‑1, интервал 30 секунд.');
+    console.log('Одноразовые коды восстановления\n' + credentials.recoveryCodes.join('\n'));
   } else {
     throw new Error('Использование: npm run admin:create -- supervisor (логин: 3–32 строчных латинских символа, цифры, _ или -).');
   }
@@ -58,4 +85,5 @@ try {
   process.exitCode = 1;
 } finally {
   db?.close();
+  lease?.close();
 }

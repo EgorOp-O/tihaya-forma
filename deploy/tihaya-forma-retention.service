@@ -1,0 +1,6 @@
+[Unit]
+Description=Purge Tihaya Forma bookings older than 90 days
+
+[Service]
+Type=oneshot
+ExecStart=/opt/tihaya-forma/manage-service.sh bookings:purge --days 90

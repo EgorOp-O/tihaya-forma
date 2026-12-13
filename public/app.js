@@ -82,6 +82,7 @@ function initDashboard(root) {
   const previous = document.getElementById('previous');
   const next = document.getElementById('next');
   const logout = document.getElementById('logout');
+  const revoke = document.getElementById('revoke-sessions');
   const statuses = { new: 'Новая', confirmed: 'Подтверждена', declined: 'Отклонена' };
   const date = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
   let page = 1;
@@ -132,6 +133,23 @@ function initDashboard(root) {
 
   channel?.addEventListener('message', event => {
     if (event.data === 'logout') endSession();
+  });
+  bindForm('password-form', 'password-feedback', async (form, fields) => {
+    await request('/api/admin/password', { method: 'POST', csrf, body: fields });
+    form.reset();
+    channel?.postMessage('logout');
+    endSession();
+  });
+  revoke.addEventListener('click', async () => {
+    revoke.disabled = true;
+    try {
+      await request('/api/admin/sessions/revoke', { method: 'POST', csrf });
+      channel?.postMessage('logout');
+      endSession();
+    } catch (error) {
+      report(error);
+      revoke.disabled = false;
+    }
   });
   window.addEventListener('pagehide', clearPanel);
   document.addEventListener('visibilitychange', () => {

@@ -6,14 +6,15 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Secret, TOTP } from 'otpauth';
-import { createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt } from '../src/auth.js';
+import { changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
 import { activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
-  openDatabase, privateDir, releaseContact, saveSession, transaction } from '../src/db.js';
+  openDatabase, privateDir, releaseContact, rotateDatabaseKey, saveSession, transaction } from '../src/db.js';
 import { loadRecipient, readContact } from '../src/contacts.js';
 import { decryptContact, generateRecipient } from '../offline/contacts.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from '../src/limits.js';
 import { adminLookup, bookingKey, passwordContext, passwordKey, seal, sessionKey, unseal } from '../src/secrets.js';
+import { verifyHistory } from '../src/history.js';
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-security-'));
@@ -112,13 +113,81 @@ test('an offline recipient protects earlier and new contacts, including after ba
     await assert.rejects(createBackup(dataDir, master, backups), /режим защиты/);
     file = await createBackup(dataDir, master, backups, recipient);
   } finally { protectedDb.db.close(); }
-  await assert.rejects(openDatabase(dataDir, master), /исходный открытый ключ/);
-  await assert.rejects(openDatabase(dataDir, master, { recipient: { ...recipient, id: '0'.repeat(64) } }), /исходный открытый ключ/);
+  await assert.rejects(openDatabase(dataDir, master), /открытый ключ/);
   const restored = await openDatabase(dirname(file), master, { recipient });
   try {
     const row = restored.db.prepare('SELECT * FROM bookings WHERE id = ?').get(first.id);
     const { envelope } = readContact(restored.vault, row);
     assert.deepEqual(await decryptContact(envelope, first.id, pair.privateKey, pair.passphrase), contacts);
+  } finally { restored.db.close(); }
+});
+
+test('recipient and master rotation preserve both generations, admin credentials and the verified backup', async t => {
+  const directory = await temporaryDirectory(t);
+  const config = localConfig(directory);
+  const old = getOtpKey(config);
+  const pairs = [generateRecipient(), generateRecipient()];
+  const recipients = [];
+  for (const [i, pair] of pairs.entries()) {
+    const path = join(directory, 'recipient-' + i);
+    await writeFile(path, pair.publicKey);
+    recipients.push(loadRecipient({ contactsPublicFile: path, contactsFingerprint: pair.id }));
+  }
+  const ids = ['0000000000000021', '0000000000000022'];
+  const fixture = { workshop: 'wheel', guests: 1, name: 'Пробный', email: 'rotation@example.invalid', comment: '' };
+  const first = await openDatabase(config.dataDir, old, { recipient: recipients[0] });
+  let credentials;
+  const username = 'rotate-demo';
+  const ref = adminLookup(old, username);
+  const session = { username: ref, hash: randomBytes(32).toString('hex'), ip: '192.0.2.1', expiresAt: Date.now() + 1800000 };
+  try {
+    credentials = await provisionAdmin(first.db, old, username, false, first.vault.trafficKey);
+    assert.equal(await insertPublicBooking(first.db, first.vault, { ...fixture, id: ids[0] }), 0);
+    saveSession(first.db, sessionKey(old), session);
+    assert.equal(changeStatus(first.db, first.vault, sessionKey(old), ids[0], 'confirmed', 1, session, session.ip).version, 2);
+  } finally { first.db.close(); }
+  const second = await openDatabase(config.dataDir, old, { recipient: recipients[1] });
+  try {
+    assert.equal(await insertPublicBooking(second.db, second.vault, { ...fixture, id: ids[1] }), 0);
+    second.db.exec('BEGIN');
+    try {
+      second.db.exec('DELETE FROM booking_history');
+      assert.throws(() => verifyHistory(second.db, second.vault.key), /целостность/);
+    } finally { second.db.exec('ROLLBACK'); }
+    second.db.exec('BEGIN');
+    try {
+      second.db.exec("UPDATE booking_history SET to_status = 'declined'");
+      assert.throws(() => verifyHistory(second.db, second.vault.key), /целостность/);
+    } finally { second.db.exec('ROLLBACK'); }
+  } finally { second.db.close(); }
+  await rotateStorageKey(config, recipients[1]);
+  const next = getOtpKey(config);
+  assert.notDeepEqual(next, old);
+  await rotateDatabaseKey(config.dataDir, old, next, recipients[1]);
+  await assert.rejects(openDatabase(config.dataDir, old, { recipient: recipients[1] }), /Ключ шифрования/);
+  const file = await createBackup(config.dataDir, next, join(directory, 'backups'), recipients[1]);
+  const restored = await openDatabase(dirname(file), next, { recipient: recipients[1] });
+  try {
+    const { db, vault } = restored;
+    assert.equal(db.prepare('SELECT count(*) AS total FROM sessions').get().total, 0);
+    for (const [i, id] of ids.entries()) {
+      const { envelope } = readContact(vault, db.prepare('SELECT * FROM bookings WHERE id = ?').get(id));
+      assert.equal((await decryptContact(envelope, id, pairs[i].privateKey, pairs[i].passphrase)).email, fixture.email);
+      const wrong = pairs[1 - i];
+      await assert.rejects(decryptContact(envelope, id, wrong.privateKey, wrong.passphrase));
+    }
+    verifyHistory(db, vault.key);
+    const recovery = { username, password: credentials.password, code: credentials.recoveryCodes[0] };
+    assert.ok(await login(db, next, sessionKey(next), session.ip, recovery, vault.trafficKey));
+    assert.equal(await login(db, next, sessionKey(next), session.ip, recovery, vault.trafficKey), null);
+    const identity = { username: adminLookup(next, username), hash: session.hash, ip: session.ip, expiresAt: Date.now() + 1800000 };
+    saveSession(db, sessionKey(next), identity);
+    const code = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) }).generate();
+    assert.ok(await changeAdminPassword(db, next, sessionKey(next), identity, session.ip,
+      { password: credentials.password, newPassword: 'a newly minted test password', code }));
+    assert.equal(activeSession(db, sessionKey(next), identity.hash, identity.ip), null);
+    assert.ok(await login(db, next, sessionKey(next), session.ip,
+      { username, password: 'a newly minted test password', code: credentials.recoveryCodes[1] }, vault.trafficKey));
   } finally { restored.db.close(); }
 });
 
@@ -224,7 +293,7 @@ test('production encryption key can be mounted separately and must be private', 
   const path = join(secrets, 'storage.key');
   const env = {
     APP_MODE: 'production', APP_ORIGIN: 'https://studio.example.com', ADMIN_IP: '192.0.2.1',
-    APP_DATA_DIR: join(directory, 'data'), TLS_CERT_FILE: 'cert', TLS_KEY_FILE: 'key',
+    APP_DATA_DIR: join(directory, 'data'), TLS_CERT_FILE: join(directory, 'cert'), TLS_KEY_FILE: join(directory, 'key'),
     ADMIN_TLS_CA_FILE: join(directory, 'ca.pem'), ADMIN_TLS_CERT_SHA256: 'a'.repeat(64),
     CONTACTS_PUBLIC_KEY_FILE: join(directory, 'pub.pem'), CONTACTS_PUBLIC_KEY_SHA256: 'b'.repeat(64),
     OTP_ENCRYPTION_KEY_FILE: path,
@@ -279,14 +348,15 @@ test('login attempts remain limited after the database reopens', async t => {
   const first = await openDatabase(config.dataDir, key);
   const start = Date.now();
   try {
-    for (let attempt = 0; attempt < 6; attempt++) assert.equal(reserveLoginAttempt(first.db, start), 0);
+    for (let attempt = 0; attempt < 4; attempt++) assert.equal(reserveLoginAttempt(first.db, 'source-a', 'user-a', start), 0);
   } finally {
     first.db.close();
   }
   const second = await openDatabase(config.dataDir, key);
   try {
-    assert.equal(reserveLoginAttempt(second.db, start + 3000), 597);
-    assert.equal(reserveLoginAttempt(second.db, start + 10 * 60 * 1000), 0);
+    assert.equal(reserveLoginAttempt(second.db, 'source-b', 'user-a', start), 1);
+    assert.equal(reserveLoginAttempt(second.db, 'source-b', 'user-b', start), 0);
+    assert.equal(reserveLoginAttempt(second.db, 'source-a', 'user-a', start + 1000), 0);
   } finally {
     second.db.close();
   }

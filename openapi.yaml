@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Тихая форма API
-  version: 2.0.0
+  version: 2.1.0
   description: >-
     API каталога и записи на мастер-классы. Административные операции выполняются через закрытый доступ.
 servers:
@@ -31,7 +31,7 @@ paths:
       description: Откройте /booking и сохраните cookie forma_booking_form (в HTTPS-режиме __Host-forma_booking_form). Передайте значение скрытого поля csrf_token в X-CSRF-Token.
       parameters:
         - $ref: '#/components/parameters/Origin'
-        - $ref: '#/components/parameters/Csrf'
+        - $ref: '#/components/parameters/FormCsrf'
       requestBody:
         required: true
         content:
@@ -47,6 +47,7 @@ paths:
                 guests: {type: integer, minimum: 1, maximum: 4}
                 comment: {type: string, maxLength: 500}
                 consent: {const: true}
+                website: {const: '', description: Скрытое поле формы. Оставьте пустым или опустите.}
       responses:
         '201':
           description: Заявка принята
@@ -73,7 +74,7 @@ paths:
       description: Откройте /admin и сохраните cookie формы входа. Передайте значение скрытого поля csrf_token в X-CSRF-Token.
       parameters:
         - $ref: '#/components/parameters/Origin'
-        - $ref: '#/components/parameters/Csrf'
+        - $ref: '#/components/parameters/FormCsrf'
       requestBody:
         required: true
         content:
@@ -85,7 +86,7 @@ paths:
               properties:
                 username: {type: string, pattern: '^[a-z0-9][a-z0-9_-]{2,31}$'}
                 password: {type: string, format: password, minLength: 1, maxLength: 128}
-                code: {type: string, pattern: '^[0-9]{6}$'}
+                code: {type: string, pattern: '^(?:[0-9]{6}|[A-Za-z0-9_-]{27})$', description: Код TOTP или одноразовый код восстановления}
       responses:
         '204':
           description: Вход выполнен
@@ -293,12 +294,67 @@ paths:
         '422': {$ref: '#/components/responses/Validation'}
         '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
+  /api/admin/password:
+    post:
+      operationId: changeAdminPassword
+      summary: Сменить пароль и отозвать сеансы
+      security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password, newPassword, code]
+              properties:
+                password: {type: string, format: password, minLength: 1, maxLength: 128}
+                newPassword: {type: string, format: password, minLength: 16, maxLength: 128}
+                code: {type: string, pattern: '^[0-9]{6}$'}
+      responses:
+        '204': {description: 'Пароль изменён, сеансы завершены'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '429': {$ref: '#/components/responses/RateLimit'}
+  /api/admin/sessions/revoke:
+    post:
+      operationId: revokeAdminSessions
+      summary: Завершить все сеансы текущего аккаунта
+      security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Csrf'
+      responses:
+        '204': {description: Сеансы завершены}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /healthz:
+    get:
+      operationId: health
+      summary: Проверить доступность SQLite
+      responses:
+        '200':
+          description: Хранилище доступно
+          content: {application/json: {schema: {type: object, required: [status], properties: {status: {const: ok}}}}}
+        '503':
+          description: Хранилище недоступно
+          content: {application/json: {schema: {type: object, required: [status], properties: {status: {const: unavailable}}}}}
 components:
   securitySchemes:
     adminCertificate: {type: mutualTLS, description: Клиентский сертификат администратора для production}
     localSession: {type: apiKey, in: cookie, name: forma_session}
     productionSession: {type: apiKey, in: cookie, name: __Host-forma_session}
   parameters:
+    FormCsrf:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      description: Подписанный токен из HTML. Для заявки подождите 1,5 секунды после получения формы.
+      schema: {type: string, pattern: '^[0-9]{13}\.[A-Za-z0-9_-]{43}$'}
     Origin:
       name: Origin
       in: header

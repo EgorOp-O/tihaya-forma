@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, chown, cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -9,12 +9,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Secret, TOTP } from 'otpauth';
 import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
 import { loadTls } from '../src/tls.js';
-import { adminLookup } from '../src/secrets.js';
+import { adminLookup, scopedRef } from '../src/secrets.js';
 import { decryptContact, generateRecipient } from '../offline/contacts.js';
 
 async function availablePort() {
@@ -37,7 +38,7 @@ test('admin IP is an exact canonical address and production rejects unsafe confi
   const production = { APP_MODE: 'production', APP_ORIGIN: 'https://studio.example.com',
     ADMIN_TLS_CA_FILE: join(tmpdir(), 'admin.pem'), ADMIN_TLS_CERT_SHA256: 'a'.repeat(64),
     CONTACTS_PUBLIC_KEY_FILE: join(tmpdir(), 'contacts.pem'), CONTACTS_PUBLIC_KEY_SHA256: 'b'.repeat(64),
-    TLS_CERT_FILE: 'cert', TLS_KEY_FILE: 'key', OTP_ENCRYPTION_KEY: 'aa'.repeat(32) };
+    TLS_CERT_FILE: join(tmpdir(), 'cert'), TLS_KEY_FILE: join(tmpdir(), 'key'), OTP_ENCRYPTION_KEY: 'aa'.repeat(32) };
   assert.throws(() => loadConfig({ ...production, ADMIN_IP: '::ffff:127.0.0.1' }));
   const config = loadConfig({ ...production, ADMIN_IP: '203.0.113.2' });
   assert.equal(config.adminIp, '203.0.113.2');
@@ -63,8 +64,13 @@ async function bookingFlow(t, offline) {
   if (offline) await writeFile(env.CONTACTS_PUBLIC_KEY_FILE, keys.publicKey);
   const config = loadConfig(env);
   const key = getOtpKey(config);
-  const { db: database } = await openDatabase(config.dataDir, key);
+  const { db: database, vault } = await openDatabase(config.dataDir, key);
   const credentials = await provisionAdmin(database, key, 'test-admin', false);
+  if (offline) {
+    const source = scopedRef(vault.trafficKey, 'booking-source', '127.0.0.1');
+    const insert = database.prepare('INSERT INTO booking_sources (source, created_at) VALUES (?, ?)');
+    for (let i = 0; i < 119; i++) insert.run(source, Date.now() - 12 * 3600000);
+  }
   database.close();
 
   const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
@@ -85,7 +91,7 @@ async function bookingFlow(t, offline) {
       const cookie = response.headers.get('set-cookie');
       assert.match(cookie, /HttpOnly; SameSite=Strict; Path=\//);
       const markup = await response.text();
-      const [, csrf] = markup.match(/name="csrf_token" value="([A-Za-z0-9_-]{43})"/);
+      const [, csrf] = markup.match(/name="csrf_token" value="(\d{13}\.[A-Za-z0-9_-]{43})"/);
       return { Cookie: cookie.split(';')[0], 'X-CSRF-Token': csrf };
     };
     const bookingForm = await formHeaders('/booking');
@@ -103,6 +109,16 @@ async function bookingFlow(t, offline) {
     }
     const catalog = await request('/api/workshops');
     assert.equal((await catalog.json()).workshops.length, 3);
+    const head = await request('/api/workshops', { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), '');
+    assert.equal((await request('/api/workshops', { method: 'OPTIONS' })).headers.get('allow'), 'GET, HEAD');
+    assert.deepEqual(await (await request('/healthz')).json(), { status: 'ok' });
+    assert.match(await (await request('/.well-known/security.txt')).text(), /Contact: https:/);
+    assert.equal((await request('/booking/?workshop=wheel', { redirect: 'manual' })).headers.get('location'), '/booking?workshop=wheel');
+    const icon = await request('/favicon.ico');
+    assert.equal(icon.status, 200);
+    assert.equal((await request('/favicon.ico', { headers: { 'If-None-Match': icon.headers.get('etag') } })).status, 304);
     const getWithBody = await new Promise((resolve, reject) => {
       const req = http.request(`${origin}/api/workshops`, { headers: { 'Content-Length': '2' } }, response => {
         response.resume();
@@ -128,7 +144,8 @@ async function bookingFlow(t, offline) {
     const revisited = await request('/booking?workshop=unknown-class', { headers: { Cookie: bookingForm.Cookie } });
     assert.equal(revisited.headers.has('set-cookie'), false);
     const markup = await revisited.text();
-    assert.ok(markup.includes(`value="${bookingForm['X-CSRF-Token']}"`));
+    assert.match(markup, /name="csrf_token" value="\d{13}\.[A-Za-z0-9_-]{43}"/);
+    assert.match(markup, /class="booking-trap"/);
     assert.equal(markup.includes('unknown-class'), false);
     const wrongOrigin = await request('/api/bookings', write('POST', booking, { ...bookingForm, Origin: 'https://example.com' }));
     assert.equal(wrongOrigin.status, 403);
@@ -137,9 +154,12 @@ async function bookingFlow(t, offline) {
     const preflight = await request('/api/bookings', { method: 'OPTIONS', headers: {
       Origin: 'https://example.com', 'Access-Control-Request-Method': 'POST',
     } });
-    assert.equal(preflight.status, 405);
+    assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.has('access-control-allow-origin'), false);
-    assert.equal((await request('/api/bookings', write('POST', { ...booking, consent: false }))).status, 422);
+    assert.equal((await request('/api/bookings', write('POST', booking, anotherForm))).status, 403);
+    const age = Date.now() - Number(bookingForm['X-CSRF-Token'].split('.')[0]);
+    await delay(Math.max(0, 1550 - age));
+    assert.equal((await request('/api/bookings', write('POST', { ...booking, website: 'filled' }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, name: 'Имя\u202e' }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, comment: 'x'.repeat(4100) }))).status, 413);
     assert.equal((await request('/api/bookings', write('POST', booking, { ...bookingForm, 'Content-Type': 'text/plain' }))).status, 415);
@@ -160,6 +180,11 @@ async function bookingFlow(t, offline) {
     assert.equal((await request('/api/bookings')).status, 405);
     assert.equal((await readFile(join(config.dataDir, 'studio.sqlite'))).includes(Buffer.from(booking.email)), false);
 
+    if (offline) {
+      const quota = await request('/api/bookings', write('POST', booking));
+      assert.equal(quota.status, 429);
+      assert.ok(Number(quota.headers.get('retry-after')) > 11 * 3600);
+    }
     const lock = new DatabaseSync(join(config.dataDir, 'studio.sqlite'));
     try {
       lock.exec('BEGIN IMMEDIATE');
@@ -296,7 +321,28 @@ test('production HTTPS exposes public pages and closes admin routes to other IPs
   assert.throws(() => loadTls({ ...config, origin: new URL('https://studio.example.com') }), /APP_ORIGIN/);
   assert.throws(() => loadTls(config, Date.now() + 2 * 86400000), /срок действия/);
   const ca = await readFile(cert);
-  const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
+  let cwd = process.cwd();
+  const credentials = {};
+  if (process.getuid?.() === 0) {
+    cwd = join(directory, 'release');
+    for (const item of ['src', 'public', 'node_modules', 'package.json']) {
+      await cp(item, join(cwd, item), { recursive: true });
+    }
+    // Docker can place the checkout below /root. The disposable release can be traversed by nobody.
+    await chmod(directory, 0o755);
+    await chmod(cwd, 0o755);
+    for (const entry of await readdir(cwd, { recursive: true, withFileTypes: true })) {
+      if (entry.isDirectory()) await chmod(join(entry.parentPath, entry.name), 0o755);
+    }
+    privateDir(env.APP_DATA_DIR);
+    await chown(env.APP_DATA_DIR, 65534, 65534);
+    await chmod(secrets, 0o700);
+    await chown(secrets, 65534, 65534);
+    await chown(key, 65534, 65534);
+    credentials.uid = 65534;
+    credentials.gid = 65534;
+  }
+  const server = spawn(process.execPath, ['src/server.js'], { env, cwd, windowsHide: true, ...credentials });
   let diagnostics = '';
   server.stderr.on('data', chunk => { diagnostics += chunk; });
   try {

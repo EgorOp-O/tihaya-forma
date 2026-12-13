@@ -24,7 +24,7 @@ jobs:
           git ls-files -z | while IFS= read -r -d '' path; do
             case "$path" in
               .env.example|deploy/production.env.example) ;;
-              *.env|*.env.*|*.key|*.pem|*.cred|*.csr|*.srl|*.der|*.jks|*.keystore|*.p12|*.pfx|*.p8|*.jwe|*.age|*.secret|*.sqlite*|*.db|*.db-*|*.bak|*.log|*/node_modules/*|node_modules/*|*/backups/*|backups/*|*/secrets/*|secrets/*|*/credentials/*|credentials/*)
+              *.env|*.env.*|*.key|*.key.pending|*.pem|*.cred|*.csr|*.srl|*.der|*.jks|*.keystore|*.p12|*.pfx|*.p8|*.jwe|*.age|*.secret|*.sqlite*|*.db|*.db-*|*.bak|*.log|*/node_modules/*|node_modules/*|*/backups/*|backups/*|*/secrets/*|secrets/*|*/credentials/*|credentials/*)
                 printf 'Private file tracked by Git: %s\n' "$path" >&2
                 exit 1
                 ;;
@@ -61,6 +61,50 @@ jobs:
       - run: npm audit signatures
       - run: npm audit --omit=dev
       - run: npm test
+      - name: Check coverage of database, cryptography and authentication
+        if: runner.os == 'Linux'
+        run: node --test --experimental-test-coverage --test-coverage-include='src/{auth,contacts,db,history,secrets}.js' --test-coverage-lines=75
+      - name: Verify the production test can run under Docker-style root
+        if: runner.os == 'Linux'
+        run: sudo "$(command -v node)" --test --test-name-pattern='production HTTPS' test/studio.test.js
+      - name: Build CycloneDX SBOM
+        if: runner.os == 'Linux'
+        run: npm sbom --sbom-format=cyclonedx --omit=dev > "$RUNNER_TEMP/sbom.cdx.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: runner.os == 'Linux'
+        with:
+          name: cyclonedx-sbom
+          path: ${{ runner.temp }}/sbom.cdx.json
+
+  codeql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - uses: github/codeql-action/analyze@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
+
+  zap-passive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: bash test/zap-passive.sh
 
   production-service:
     runs-on: ubuntu-24.04

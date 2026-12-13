@@ -7,6 +7,7 @@ node_modules/
 *.db
 *.pem
 *.key
+*.key.pending
 *.cred
 *.csr
 *.srl

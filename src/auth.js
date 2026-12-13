@@ -1,12 +1,12 @@
 import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { Secret, TOTP } from 'otpauth';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
-import { activeSession, privateDir, privateFile, saveSession, transaction } from './db.js';
-import { adminIdentityKey, adminLookup, passwordContext, passwordKey, readServiceCredential, seal, unseal } from './secrets.js';
+import { activeSession, privateDir, privateFile, rotateDatabaseKey, saveSession, transaction } from './db.js';
+import { adminIdentityKey, adminLookup, passwordContext, passwordKey, readServiceCredential, scopedRef, seal, unseal } from './secrets.js';
 import { windowsProtect } from './windows-secrets.js';
 
 const scryptAsync = promisify(scrypt);
@@ -15,9 +15,11 @@ const passwordOptions = { N: 2 ** 17, r: 8, p: 1, maxmem: 160 * 1024 * 1024 };
 const dummySalt = randomBytes(16).toString('hex');
 const dummyHash = randomBytes(32);
 const loginWindow = 10 * 60 * 1000;
-const maxAttempts = 6;
+const loginPolicies = [['global', 120, 0], ['source', 24, 4], ['username', 12, 4]];
 const dpapiHeader = Buffer.from('forma-dpapi-v1\n');
 export const usernameFormat = /^[a-z0-9][a-z0-9_-]{2,31}$/;
+export const otpFormat = /^[0-9]{6}$/;
+export const recoveryFormat = /^[A-Za-z0-9_-]{27}$/;
 
 function validateStoragePath(config) {
   const path = resolveStoragePath(config.otpKeyFile);
@@ -112,11 +114,43 @@ export function getOtpKey(config) {
   return key;
 }
 
+function syncPath(path) {
+  const fd = openSync(path, 'r');
+  try { fsyncSync(fd); }
+  finally { closeSync(fd); }
+}
+
+export async function rotateStorageKey(config, recipient) {
+  const oldKey = getOtpKey(config);
+  if (config.protectedCredentials) {
+    const next = readServiceCredential(join(dirname(config.otpKeyFile), 'storage.next')).toString('utf8').trim();
+    if (!/^[a-f0-9]{64}$/i.test(next)) throw new Error('Проверьте подготовленный ключ storage.next.');
+    await rotateDatabaseKey(config.dataDir, oldKey, Buffer.from(next, 'hex'), recipient);
+    return;
+  }
+  const path = config.production ? config.otpKeyFile : join(config.dataDir, 'otp.key');
+  if (!path) throw new Error('Для ротации настройте файловый ключ.');
+  privateFile(path);
+  const pending = path + '.pending';
+  if (!existsSync(pending)) {
+    const key = randomBytes(32);
+    const stored = config.production ? key.toString('hex') : encodeLocalKey(key);
+    writeFileSync(pending, stored, { flag: 'wx', mode: 0o600, flush: true });
+    if (process.platform !== 'win32') syncPath(dirname(path));
+  }
+  privateFile(pending);
+  const next = config.production ? Buffer.from(readFileSync(pending, 'utf8').trim(), 'hex') : readLocalKey(pending);
+  if (next.length !== 32) throw new Error('Проверьте подготовленный файл ключа.');
+  await rotateDatabaseKey(config.dataDir, oldKey, next, recipient);
+  renameSync(pending, path);
+  if (process.platform !== 'win32') syncPath(dirname(path));
+}
+
 function derivePassword(password, salt) {
   return scryptAsync(password, Buffer.from(salt, 'hex'), 32, passwordOptions);
 }
 
-export async function provisionAdmin(db, key, username, reset) {
+export async function provisionAdmin(db, key, username, reset, trafficKey = null) {
   const ref = adminLookup(key, username);
   const password = randomBytes(24).toString('base64url');
   const salt = randomBytes(16).toString('hex');
@@ -124,6 +158,7 @@ export async function provisionAdmin(db, key, username, reset) {
   const otp = new TOTP({ issuer: 'Тихая форма', label: username, secret: new Secret({ size: 20 }) });
   const ciphertext = seal(otp.secret.base32, ref, key);
   const verifier = seal(hash, passwordContext(ref, salt, ciphertext), passwordKey(key));
+  const recoveryCodes = trafficKey ? Array.from({ length: 8 }, () => randomBytes(20).toString('base64url')) : [];
   transaction(db, () => {
     if (!reset) {
       const { changes } = db.prepare(`INSERT OR IGNORE INTO admins
@@ -135,49 +170,97 @@ export async function provisionAdmin(db, key, username, reset) {
         .run(salt, verifier, ciphertext, ref);
       if (!changes) throw new Error('Администратор не найден.');
       db.prepare('DELETE FROM sessions WHERE username = ?').run(ref);
-      db.exec('DELETE FROM login_attempts');
+    }
+    db.prepare('DELETE FROM recovery_codes WHERE username = ?').run(ref);
+    const insert = db.prepare('INSERT INTO recovery_codes VALUES (?, ?, ?)');
+    for (const code of recoveryCodes) {
+      const digest = scopedRef(trafficKey, 'recovery-code', code);
+      insert.run(ref, digest, scopedRef(trafficKey, 'recovery-owner', username + ':' + digest));
     }
   });
-  return { password, otpSecret: otp.secret.base32 };
+  return { password, otpSecret: otp.secret.base32, recoveryCodes };
 }
 
 const hashToken = token => createHash('sha256').update(token).digest('hex');
 
-export function reserveLoginAttempt(db, now = Date.now()) {
+export function reserveLoginAttempt(db, source, username, now = Date.now()) {
   return transaction(db, () => {
-    const state = db.prepare('SELECT window_end, attempts FROM login_attempts WHERE id = 1').get();
-    if (!state || state.window_end <= now) {
-      db.prepare(`INSERT INTO login_attempts VALUES (1, ?, 1)
-        ON CONFLICT(id) DO UPDATE SET window_end = excluded.window_end, attempts = 1`).run(now + loginWindow);
-      return 0;
+    db.prepare('DELETE FROM login_budgets WHERE window_end <= ?').run(now);
+    const read = db.prepare('SELECT * FROM login_budgets WHERE scope = ? AND subject = ?');
+    const save = db.prepare(`INSERT OR REPLACE INTO login_budgets
+      (scope, subject, attempts, window_end, next_at) VALUES (?, ?, ?, ?, ?)`);
+    const subjects = { global: '', source, username };
+    const budgets = loginPolicies.map(([scope, max, grace]) => {
+      const subject = subjects[scope];
+      const state = read.get(scope, subject);
+      const attempts = state?.attempts ?? 0;
+      const end = state?.window_end ?? now + loginWindow;
+      const retryAt = attempts >= max ? end : state?.next_at ?? now;
+      return { scope, subject, attempts: attempts + 1, end, retryAt, grace };
+    });
+    const retry = Math.max(...budgets.map(budget => budget.retryAt)) - now;
+    if (retry > 0) return Math.ceil(retry / 1000);
+    for (const { scope, subject, attempts, end, grace } of budgets) {
+      const backoff = grace && attempts >= grace ? Math.min(60, 2 ** (attempts - grace)) * 1000 : 0;
+      save.run(scope, subject, attempts, end, Math.min(end, now + backoff));
     }
-    if (state.attempts >= maxAttempts) return Math.ceil((state.window_end - now) / 1000);
-    db.exec('UPDATE login_attempts SET attempts = attempts + 1 WHERE id = 1');
     return 0;
   });
 }
 
-export async function login(db, otpKey, sessionKey, ip, { username, password, code }) {
-  const ref = adminLookup(otpKey, username);
-  const admin = db.prepare('SELECT password_salt, password_ciphertext, otp_ciphertext FROM admins WHERE username = ?').get(ref);
+async function passwordMatches(key, ref, admin, password) {
   const candidate = await derivePassword(password, admin?.password_salt ?? dummySalt);
   const expected = admin ? Buffer.from(unseal(admin.password_ciphertext,
-    passwordContext(ref, admin.password_salt, admin.otp_ciphertext), passwordKey(otpKey)), 'hex') : dummyHash;
-  if (expected.length !== candidate.length || !timingSafeEqual(candidate, expected) || !admin) return null;
-  const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, ref, otpKey)) });
-  const timestamp = Date.now();
+    passwordContext(ref, admin.password_salt, admin.otp_ciphertext), passwordKey(key)), 'hex') : dummyHash;
+  return expected.length === candidate.length && timingSafeEqual(candidate, expected) && Boolean(admin);
+}
+
+function consumeSecondFactor(db, key, ref, admin, code, timestamp, recovery) {
+  if (recovery) {
+    const { trafficKey, username } = recovery;
+    const digest = scopedRef(trafficKey, 'recovery-code', code);
+    if (!db.prepare('SELECT 1 FROM admins WHERE username = ? AND password_ciphertext = ?').get(ref, admin.password_ciphertext)) return false;
+    const tag = scopedRef(trafficKey, 'recovery-owner', username + ':' + digest);
+    return db.prepare('DELETE FROM recovery_codes WHERE username = ? AND digest = ? AND integrity_tag = ?')
+      .run(ref, digest, tag).changes === 1;
+  }
+  const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, ref, key)) });
   const delta = otp.validate({ token: code, window: 1, timestamp });
-  if (delta === null) return null;
+  if (delta === null) return false;
   const step = Math.floor(timestamp / (otp.period * 1000)) + delta;
+  return db.prepare('UPDATE admins SET last_step = ? WHERE username = ? AND last_step < ? AND password_ciphertext = ?')
+    .run(step, ref, step, admin.password_ciphertext).changes === 1;
+}
+
+export async function login(db, otpKey, sessionKey, ip, { username, password, code }, trafficKey = null) {
+  const ref = adminLookup(otpKey, username);
+  const admin = db.prepare('SELECT password_salt, password_ciphertext, otp_ciphertext FROM admins WHERE username = ?').get(ref);
+  if (!(await passwordMatches(otpKey, ref, admin, password))) return null;
+  const recovery = trafficKey && recoveryFormat.test(code) ? { trafficKey, username } : null;
+  if (!recovery && !otpFormat.test(code)) return null;
+  const timestamp = Date.now();
   return transaction(db, () => {
-    const consumed = db.prepare('UPDATE admins SET last_step = ? WHERE username = ? AND last_step < ? AND password_ciphertext = ?')
-      .run(step, ref, step, admin.password_ciphertext).changes;
-    if (!consumed) return null;
+    if (!consumeSecondFactor(db, otpKey, ref, admin, code, timestamp, recovery)) return null;
     const token = randomBytes(32).toString('base64url');
     db.prepare('DELETE FROM sessions WHERE idle_until <= ? OR username = ?').run(timestamp, ref);
     saveSession(db, sessionKey, { hash: hashToken(token), username: ref, ip, expiresAt: timestamp + sessionSeconds * 1000 });
-    db.exec('DELETE FROM login_attempts');
     return token;
+  });
+}
+
+export async function changeAdminPassword(db, key, signingKey, session, ip, { password, newPassword, code }) {
+  const ref = session.username;
+  const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(ref);
+  if (!(await passwordMatches(key, ref, admin, password))) return false;
+  const salt = randomBytes(16).toString('hex');
+  const hash = (await derivePassword(newPassword, salt)).toString('hex');
+  const protectedHash = seal(hash, passwordContext(ref, salt, admin.otp_ciphertext), passwordKey(key));
+  return transaction(db, () => {
+    if (activeSession(db, signingKey, session.hash, ip)?.username !== ref
+        || !consumeSecondFactor(db, key, ref, admin, code, Date.now(), null)) return false;
+    db.prepare('UPDATE admins SET password_salt = ?, password_ciphertext = ? WHERE username = ?').run(salt, protectedHash, ref);
+    db.prepare('DELETE FROM sessions WHERE username = ?').run(ref);
+    return true;
   });
 }
 
@@ -209,12 +292,13 @@ function liveFormCookie(req, name, now) {
   return deadline > now && deadline <= now + formSeconds ? value : '';
 }
 
-function formToken(key, purpose, value) {
-  return createHmac('sha256', key).update(`forma:form-csrf:${purpose}:${value}`).digest('base64url');
+function formToken(key, purpose, value, issuedAt) {
+  return createHmac('sha256', key).update(`forma:form-csrf:v2:${purpose}:${value}:${issuedAt}`).digest('base64url');
 }
 
 export function issueFormToken(key, config, req, res, purpose) {
-  const now = Math.floor(Date.now() / 1000);
+  const issuedAt = Date.now();
+  const now = Math.floor(issuedAt / 1000);
   const name = formCookieName(config, purpose);
   let value = liveFormCookie(req, name, now);
   if (!value) {
@@ -222,12 +306,19 @@ export function issueFormToken(key, config, req, res, purpose) {
     res.setHeader('Set-Cookie',
       `${name}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${formSeconds}${config.production ? '; Secure' : ''}`);
   }
-  return formToken(key, purpose, value);
+  return `${issuedAt}.${formToken(key, purpose, value, issuedAt)}`;
 }
 
-export function formTokenMatches(key, config, req, purpose) {
-  const value = liveFormCookie(req, formCookieName(config, purpose), Math.floor(Date.now() / 1000));
-  return Boolean(value) && csrfMatches({ csrf: formToken(key, purpose, value) }, req.headers['x-csrf-token']);
+export function formTokenMatches(key, config, req, purpose, now = Date.now()) {
+  const value = liveFormCookie(req, formCookieName(config, purpose), Math.floor(now / 1000));
+  const token = req.headers['x-csrf-token'];
+  const match = typeof token === 'string' && /^(\d{13})\.([A-Za-z0-9_-]{43})$/.exec(token);
+  if (!value || !match) return false;
+  const issuedAt = Number(match[1]);
+  const age = now - issuedAt;
+  return age >= 0 && age < formSeconds * 1000
+    && csrfMatches({ csrf: formToken(key, purpose, value, issuedAt) }, match[2])
+    && (purpose !== 'booking' || age >= 1500);
 }
 
 export function currentSession(db, key, config, req, ip) {

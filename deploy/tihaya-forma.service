@@ -23,6 +23,7 @@ StateDirectory=tihaya-forma
 StateDirectoryMode=0700
 UMask=0077
 LimitCORE=0
+LimitNOFILE=4096
 TasksMax=64
 MemoryMax=512M
 LogRateLimitIntervalSec=30s

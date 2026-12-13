@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { homedir, platform } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,6 +34,29 @@ export function canonicalIp(value) {
   return [high >> 8, high & 255, low >> 8, low & 255].join('.');
 }
 
+function ipList(value, label) {
+  const block = new BlockList();
+  for (const entry of (value ?? '').split(',')) {
+    const [address, bits, extra] = entry.trim().split('/');
+    const ip = canonicalIp(address);
+    if (!ip || extra !== undefined || ['0.0.0.0', '::'].includes(ip)) throw new Error('Проверьте ' + label);
+    const family = ip.includes(':') ? 'ipv6' : 'ipv4';
+    if (bits === undefined) block.addAddress(ip, family);
+    else {
+      if (isIP(address) !== isIP(ip) || !/^[1-9][0-9]{0,2}$/.test(bits)) throw new Error('Проверьте CIDR в ' + label);
+      block.addSubnet(ip, Number(bits), family);
+    }
+  }
+  return ip => Boolean(ip && block.check(ip, ip.includes(':') ? 'ipv6' : 'ipv4'));
+}
+
+function bounded(env, name, fallback, min, max) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(raw) || +raw < min || +raw > max) throw new Error('Проверьте ' + name);
+  return Number(raw);
+}
+
 export function requireUnprivileged(config, uid = process.geteuid?.()) {
   if (config.production && uid === 0) {
     throw new Error('Запускайте приложение и команды управления в production под непривилегированной учётной записью.');
@@ -53,15 +76,20 @@ export function loadConfig(env = process.env) {
   }
 
   const adminIp = production ? canonicalIp(env.ADMIN_IP) : '127.0.0.1';
-  if (production && (!adminIp || adminIp === '::' || adminIp === '::1'
-    || adminIp === '0.0.0.0' || adminIp.startsWith('127.'))) {
-    throw new Error('В production укажите один точный IP администратора в ADMIN_IP.');
-  }
+  const adminAddressAllowed = ipList(production ? env.ADMIN_IP : adminIp, 'ADMIN_IP');
   if (!production && env.ADMIN_IP && canonicalIp(env.ADMIN_IP) !== adminIp) {
     throw new Error('Для внешнего IP нужны APP_MODE=production и HTTPS.');
   }
   const bind = production ? (env.APP_BIND ?? '0.0.0.0') : '127.0.0.1';
   if (!isIP(bind)) throw new Error('Укажите IP-адрес в APP_BIND.');
+  const trustProxy = env.TRUST_PROXY === '1';
+  if (trustProxy && !production) throw new Error('TRUST_PROXY требует production.');
+  if (!trustProxy && production && (adminAddressAllowed('127.0.0.1') || adminAddressAllowed('::1'))) {
+    throw new Error('Проверьте ADMIN_IP для production.');
+  }
+  const trustedProxy = trustProxy ? ipList(env.TRUSTED_PROXY_IP, 'TRUSTED_PROXY_IP') : () => false;
+  const proxyCertificate = trustProxy ? env.TRUSTED_PROXY_CERT_SHA256?.toUpperCase() : null;
+  if (proxyCertificate && !/^[A-F0-9]{64}$/.test(proxyCertificate)) throw new Error('Проверьте TRUSTED_PROXY_CERT_SHA256.');
 
   const root = platform() === 'win32' ? env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
     : env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
@@ -93,8 +121,8 @@ export function loadConfig(env = process.env) {
   const otpKeyFile = protectedCredentials ? join(env.CREDENTIALS_DIRECTORY, 'storage.key') : env.OTP_ENCRYPTION_KEY_FILE;
   const tlsKey = protectedCredentials ? join(env.CREDENTIALS_DIRECTORY, 'tls.key') : env.TLS_KEY_FILE;
   if (production) {
-    if (!env.TLS_CERT_FILE || !tlsKey) {
-      throw new Error('Для production нужны TLS_CERT_FILE и TLS_KEY_FILE.');
+    if (!env.TLS_CERT_FILE || !tlsKey || !isAbsolute(env.TLS_CERT_FILE) || !isAbsolute(tlsKey)) {
+      throw new Error('Для production нужны абсолютные TLS_CERT_FILE и TLS_KEY_FILE.');
     }
     if (otpKeyFile) {
       if ((!protectedCredentials && env.OTP_ENCRYPTION_KEY) || !isAbsolute(otpKeyFile)) {
@@ -105,8 +133,16 @@ export function loadConfig(env = process.env) {
       throw new Error('Укажите OTP_ENCRYPTION_KEY_FILE или OTP_ENCRYPTION_KEY (64 hex-символа).');
     }
   }
-  return Object.freeze({ production, origin, adminIp, adminCa, adminCertFingerprint, bind, dataDir,
-    port: Number(origin.port || (production ? 443 : 80)),
+  const securityContact = env.SECURITY_CONTACT || 'https://github.com/EgorOp-O/tihaya-forma/security/policy';
+  const contactUrl = URL.parse(securityContact);
+  if (!contactUrl || !['https:', 'mailto:'].includes(contactUrl.protocol) || /[\s\p{Cc}]/u.test(securityContact)) {
+    throw new Error('Проверьте SECURITY_CONTACT.');
+  }
+  return Object.freeze({ production, origin, adminIp, adminAddressAllowed, trustedProxy, proxyCertificate, adminCa, adminCertFingerprint, bind, dataDir,
+    securityContact, hstsPreload: env.HSTS_PRELOAD === '1',
+    port: bounded(env, 'APP_PORT', Number(origin.port || (production ? 443 : 80)), 1, 65535),
+    peerConnections: bounded(env, 'PEER_CONNECTIONS', 64, 8, 512),
+    maxConnections: bounded(env, 'MAX_CONNECTIONS', 512, 64, 2048),
     tlsCert: env.TLS_CERT_FILE, tlsKey, protectedCredentials, contactsPublicFile, contactsFingerprint,
     otpKeyFile: production ? otpKeyFile : null,
     otpKey: production && !protectedCredentials && env.OTP_ENCRYPTION_KEY ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,

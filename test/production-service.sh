@@ -29,7 +29,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=CI admin CA' \
   -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
   -keyout "$fixtures/admin-ca.key" -out "$fixtures/admin-ca.pem" 2>/dev/null
 printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' > "$fixtures/client.cnf"
-for client in allowed other; do
+for client in allowed other proxy; do
   openssl req -new -newkey rsa:2048 -nodes -subj "/CN=CI $client" \
     -keyout "$fixtures/$client.key" -out "$fixtures/$client.csr" 2>/dev/null
   openssl x509 -req -days 1 -in "$fixtures/$client.csr" -CA "$fixtures/admin-ca.pem" \
@@ -110,4 +110,23 @@ sudo systemctl reload tihaya-forma.service
 wait_for_event tls_certificate_reload_failed
 curl --silent --show-error --fail --max-time 5 --cacert "$fixtures/renewed.pem" "$origin/" >/dev/null
 test "$(systemctl show -p MainPID --value tihaya-forma.service)" = "$pid"
-printf 'Verified unprivileged service, privileged file isolation, IP and TLS client certificate gates, and certificate reload.\n'
+
+sudo install -m 0644 "$fixtures/renewed.pem" /etc/tihaya-forma/tls/fullchain.pem
+sudo systemctl stop tihaya-forma.service
+sudo bash /opt/tihaya-forma/manage-service.sh key:rotate
+test ! -f /etc/tihaya-forma/credentials/storage.next.cred
+proxy_fingerprint="$(openssl x509 -in "$fixtures/proxy.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
+printf 'TRUST_PROXY=1\nTRUSTED_PROXY_IP=127.0.0.1\nTRUSTED_PROXY_CERT_SHA256=%s\n' "$proxy_fingerprint" \
+  | sudo tee -a /etc/tihaya-forma/production.env >/dev/null
+sudo systemctl start tihaya-forma.service
+proxy_cert="$(jq -sRr @uri "$fixtures/allowed.pem")"
+proxy_headers=(-H 'X-Forwarded-Proto: https' -H 'X-Forwarded-For: 192.0.2.2' -H "X-Forma-Client-Cert: $proxy_cert")
+proxied() {
+  curl --silent --show-error --retry 5 --retry-connrefused --retry-delay 1 --max-time 5 \
+    --output /dev/null --write-out '%{http_code}' --cacert "$fixtures/renewed.pem" "$@" "$origin/admin"
+}
+test "$(proxied "${proxy_headers[@]}")" = 404
+test "$(proxied "${proxy_headers[@]}" --cert "$fixtures/proxy.pem" --key "$fixtures/proxy.key")" = 200
+test "$(proxied "${proxy_headers[@]}" --cert "$fixtures/other.pem" --key "$fixtures/other.key")" = 404
+test "$(proxied "${proxy_headers[@]}" -H 'X-Forwarded-For: 192.0.2.3' --cert "$fixtures/proxy.pem" --key "$fixtures/proxy.key")" = 404
+printf 'Verified isolation, IP and mTLS, certificate reload, storage rotation and trusted proxy transport.\n'

@@ -45,7 +45,10 @@ export function loadTls(config, now = Date.now()) {
 export function adminClientAllowed(config, socket, now = Date.now()) {
   if (!config.adminCa) return true;
   if (!socket.authorized) return false;
-  const cert = socket.getPeerX509Certificate();
-  return Boolean(cert && cert.fingerprint256.replaceAll(':', '') === config.adminCertFingerprint
+  return certificateMatches(socket.getPeerX509Certificate(), config.adminCertFingerprint, now);
+}
+
+export function certificateMatches(cert, fingerprint, now = Date.now()) {
+  return Boolean(fingerprint && cert && cert.fingerprint256.replaceAll(':', '') === fingerprint
     && cert.validFromDate.getTime() <= now && now < cert.validToDate.getTime());
 }

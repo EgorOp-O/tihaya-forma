@@ -32,21 +32,23 @@ export function contactVault(masterKey, recipient) {
   return { key: bookingKey(masterKey), tagKey, recipient };
 }
 
-export function bookingTag(vault, row) {
-  return createHmac('sha256', vault.tagKey).update(JSON.stringify([
+export function bookingTag(vault, row, legacy = false) {
+  const fields = [
     row.id, row.workshop, row.guests, row.status, row.version, row.created_at, row.contact_ciphertext,
-  ])).digest();
+  ];
+  if (!legacy) fields.push(row.recipient_id);
+  return createHmac('sha256', vault.tagKey).update(JSON.stringify(fields)).digest();
 }
 
-export function verifyBooking(vault, row) {
+export function verifyBooking(vault, row, legacy = false) {
   if (!(row.integrity_tag instanceof Uint8Array) || row.integrity_tag.length !== 32
-    || !timingSafeEqual(bookingTag(vault, row), row.integrity_tag)) {
+    || !timingSafeEqual(bookingTag(vault, row, legacy), row.integrity_tag)) {
     throw new Error('Не удалось подтвердить целостность заявки.');
   }
 }
 
-function context(id, recipient) {
-  return recipient ? 'booking:jwe:v1:' + recipient.id + ':' + id : 'booking:' + id;
+export function contactContext(id, recipientId) {
+  return recipientId ? 'booking:jwe:v1:' + recipientId + ':' + id : 'booking:' + id;
 }
 
 export async function encryptForRecipient(recipient, { id, name, email, comment }) {
@@ -63,13 +65,13 @@ export async function encryptForRecipient(recipient, { id, name, email, comment 
 export function storeContact(vault, { id, name, email, comment, envelope }) {
   const value = vault.recipient ? envelope : JSON.stringify({ name, email, comment });
   if (typeof value !== 'string' || value.length === 0) throw new Error('Нет защищённых контактов.');
-  return seal(value, context(id, vault.recipient), vault.key);
+  return seal(value, contactContext(id, vault.recipient?.id), vault.key);
 }
 
 export function readContact(vault, row) {
   verifyBooking(vault, row);
-  const value = unseal(row.contact_ciphertext, context(row.id, vault.recipient), vault.key);
-  if (vault.recipient) return { envelope: value };
+  const value = unseal(row.contact_ciphertext, contactContext(row.id, row.recipient_id), vault.key);
+  if (row.recipient_id) return { envelope: value };
   const { name, email, comment } = JSON.parse(value);
   return { name, email, comment };
 }

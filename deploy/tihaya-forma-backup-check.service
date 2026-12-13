@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the age of the last Tihaya Forma off-site backup
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/tihaya-forma/backup.env
+NoNewPrivileges=yes
+PrivateTmp=yes
+ExecStart=/opt/tihaya-forma/backup.sh check

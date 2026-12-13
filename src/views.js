@@ -67,6 +67,7 @@ export function booking(workshops, selected, csrf) {
     ${heading('Запись', 'Время для глины', 'Оставьте заявку. Администратор свяжется с вами по почте, чтобы согласовать дату и время.')}
     <div class="form-layout"><form id="booking-form" class="form-panel" action="/api/bookings" method="post">
       <input type="hidden" name="csrf_token" value="${escape(csrf)}">
+      <div class="booking-trap" aria-hidden="true"><label>Оставьте поле пустым<input name="website" tabindex="-1" autocomplete="off"></label></div>
       <label>Мастер-класс<select name="workshop" required><option value="">Выберите занятие</option>${workshops.map(item => `<option value="${escape(item.slug)}"${selected === item.slug ? ' selected' : ''}>${escape(item.title)}</option>`).join('')}</select></label>
       <div class="form-row"><label>Ваше имя<input name="name" autocomplete="name" minlength="2" maxlength="80" required></label><label>Электронная почта<input type="email" name="email" autocomplete="email" maxlength="254" required></label></div>
       <label>Количество участников<select name="guests" required><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
@@ -81,6 +82,7 @@ export function privacy() {
   return layout('Обработка данных', '/privacy', `<section class="wrap page prose">${heading('Информация для посетителей', 'Обработка данных', '')}
     <p>Форма записи сохраняет имя, адрес электронной почты, выбранное занятие, число участников и пожелания, если вы их указали. Эти сведения используются для обработки заявки и согласования занятия.</p>
     <p>Данные заявки доступны администратору студии после входа. На сайте они публично не отображаются. Для защиты форм используются временные файлы cookie. Для административного входа используется сеансовый файл cookie.</p>
+    <p>Срок хранения заявок в рабочей базе составляет до 90 дней при ежедневной очистке. Зашифрованные резервные копии хранятся ещё до 30 дней по политике хранилища.</p>
     <p>«Тихая форма» — учебный проект. Для демонстрации используйте вымышленные контакты.</p></section>`);
 }
 
@@ -89,13 +91,23 @@ export function admin(session, csrf) {
     ${heading('Администрирование', 'Вход', 'Введите логин, пароль и код из приложения-аутентификатора.')}
     <form id="login-form" class="form-panel" action="/api/admin/login" method="post"><input type="hidden" name="csrf_token" value="${escape(csrf)}"><label>Логин<input name="username" autocomplete="username" autocapitalize="none" minlength="3" maxlength="32" required></label>
     <label>Пароль<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
-    <label>Код из приложения<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+    <label>Код из приложения или код восстановления<input name="code" autocapitalize="none" autocomplete="one-time-code" pattern="(?:[0-9]{6}|(?:[A-Za-z0-9_]|-){27})" maxlength="27" required></label>
     <button class="button" type="submit">Войти ${arrow}</button><p class="feedback" id="login-feedback" role="status" hidden></p><noscript><p>Для входа включите JavaScript.</p></noscript></form></section>`, true);
   return layout('Заявки', '/admin', `<section id="dashboard" class="wrap page dashboard" data-csrf="${escape(session.csrf)}">
     <div class="dashboard-heading">${heading('Администрирование', 'Заявки', 'Просматривайте записи на мастер-классы и обновляйте их статус.')}<button id="logout" class="button secondary" type="button">Выйти</button></div>
     <dl id="counts" class="counts"><div><dt>Новые</dt><dd id="count-new">—</dd></div><div><dt>Подтверждённые</dt><dd id="count-confirmed">—</dd></div><div><dt>Отклонённые</dt><dd id="count-declined">—</dd></div></dl>
     <div class="admin-controls"><label>Статус заявки<select id="status-filter"><option value="">Все статусы</option><option value="new">Новые</option><option value="confirmed">Подтверждённые</option><option value="declined">Отклонённые</option></select></label></div>
     <p class="feedback" id="admin-feedback" role="status" hidden></p><div id="bookings-list"></div>
+    <details class="form-panel account-settings"><summary>Безопасность аккаунта</summary>
+      <form id="password-form" action="/api/admin/password" method="post">
+        <label>Текущий пароль<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+        <label>Новый пароль<input name="newPassword" type="password" autocomplete="new-password" minlength="16" maxlength="128" required></label>
+        <label>Новый код из приложения<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+        <button type="submit" class="button secondary">Сменить пароль и выйти</button>
+      </form>
+      <button id="revoke-sessions" type="button" class="button secondary">Завершить все сеансы</button>
+      <p class="feedback" id="password-feedback" role="status" hidden></p>
+    </details>
     <div class="pagination" id="pagination" hidden><button type="button" class="button secondary" id="previous">← Назад</button><span id="page-number"></span><button type="button" class="button secondary" id="next">Далее →</button></div>
     <noscript><p>Для просмотра заявок включите JavaScript.</p></noscript></section>`, true);
 }

@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, openSync, closeSync, renameSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
-import { adminIdentityKey, adminLookup, bookingKey, passwordContext, passwordKey, peerRef, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
-import { bookingTag, contactVault, encryptForRecipient, readContact, storeContact, verifyBooking } from './contacts.js';
+import { adminIdentityKey, adminLookup, bookingKey, keyId, passwordContext, passwordKey, peerRef, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
+import { bookingTag, contactContext as storedContactContext, contactVault, encryptForRecipient, readContact, storeContact, verifyBooking } from './contacts.js';
+import { appendHistory, rebuildHistory, verifyHistory } from './history.js';
 
 const workshops = [
   ['wheel', 'Гончарный круг', 'Почувствуйте ритм круга и сделайте свою первую чашу или пиалу.', 120, 75],
@@ -83,6 +84,23 @@ function checkDatabaseFiles(path) {
   }
 }
 
+export function holdStorageLease(dataDir, exclusive = false) {
+  privateDir(dataDir);
+  const path = join(dataDir, 'maintenance.sqlite');
+  try { closeSync(openSync(path, 'wx', 0o600)); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  checkDatabaseFiles(path);
+  const lease = new DatabaseSync(path, { timeout: 500, defensive: true, allowExtension: false });
+  try {
+    lease.exec(exclusive ? 'BEGIN EXCLUSIVE' : 'BEGIN');
+    lease.prepare('PRAGMA schema_version').get();
+    return lease;
+  } catch {
+    lease.close();
+    throw new Error('Хранилище занято. Остановите приложение перед ротацией ключа.');
+  }
+}
+
 export async function openDatabase(dataDir, masterKey, { server = false, recipient = null } = {}) {
   const vault = contactVault(masterKey, recipient);
   privateDir(dataDir);
@@ -124,11 +142,23 @@ export async function openDatabase(dataDir, masterKey, { server = false, recipie
         idle_until INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS sessions_user ON sessions(username);
-      CREATE TABLE IF NOT EXISTS login_attempts (
-        id INTEGER PRIMARY KEY CHECK(id = 1), window_end INTEGER NOT NULL, attempts INTEGER NOT NULL
+      CREATE TABLE IF NOT EXISTS login_budgets (
+        scope TEXT NOT NULL, subject TEXT NOT NULL, attempts INTEGER NOT NULL,
+        window_end INTEGER NOT NULL, next_at INTEGER NOT NULL, PRIMARY KEY (scope, subject)
       ) STRICT;
+      CREATE INDEX IF NOT EXISTS login_budgets_expiry ON login_budgets(window_end);
+      CREATE TABLE IF NOT EXISTS booking_sources (
+        id INTEGER PRIMARY KEY, source TEXT NOT NULL, created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS booking_sources_window ON booking_sources(source, created_at DESC);
+      CREATE INDEX IF NOT EXISTS booking_sources_expiry ON booking_sources(created_at);
+      CREATE TABLE IF NOT EXISTS protected_state (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS contact_reads (
         id INTEGER PRIMARY KEY, accessed_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS recovery_codes (
+        username TEXT NOT NULL REFERENCES admins(username), digest TEXT NOT NULL,
+        integrity_tag TEXT NOT NULL, PRIMARY KEY (username, digest)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS key_verifier (
         id INTEGER PRIMARY KEY CHECK(id = 1), ciphertext TEXT NOT NULL
@@ -142,9 +172,20 @@ export async function openDatabase(dataDir, masterKey, { server = false, recipie
     const previous = verifyStorageKey(db, masterKey, vault.key, { initialize: !initialized });
     if (initialized && previous === 'ready') throw new Error('Версия защиты базы не соответствует схеме.');
     migrateContacts(db, vault.key);
-    await migrateProtection(db, vault, previous);
+    await migrateProtection(db, vault, previous, masterKey);
     migrateAdminIdentities(db, masterKey);
     migratePasswords(db, masterKey);
+    if (!db.prepare('PRAGMA table_info(booking_history)').all().some(column => column.name === 'history_tag')) {
+      if (previous.startsWith('ready:v3:')) throw new Error('Отсутствует цепочка журнала статусов.');
+      db.exec("ALTER TABLE booking_history ADD COLUMN history_tag TEXT NOT NULL DEFAULT ''");
+    }
+    if (previous.startsWith('ready:v3:')) verifyHistory(db, vault.key);
+    else rebuildHistory(db, vault.key);
+    const traffic = db.prepare("SELECT value FROM protected_state WHERE name = 'traffic'").get();
+    if (!traffic && previous.startsWith('ready:v3:')) throw new Error('Отсутствует ключ ограничений.');
+    vault.trafficKey = traffic ? Buffer.from(unseal(traffic.value, 'traffic', vault.key), 'hex') : randomBytes(32);
+    if (!traffic) db.prepare("INSERT INTO protected_state VALUES ('traffic', ?)").run(seal(vault.trafficKey.toString('hex'), 'traffic', vault.key));
+    db.exec('DROP TABLE IF EXISTS login_attempts');
     const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all().map(column => column.name);
     if (!sessionColumns.includes('integrity_tag')) {
       db.exec("DELETE FROM sessions; ALTER TABLE sessions ADD COLUMN integrity_tag BLOB NOT NULL DEFAULT X''");
@@ -190,8 +231,8 @@ export async function createBackup(dataDir, masterKey, destination, recipient = 
         throw new Error('Сначала завершите миграцию исходной базы на действующую схему.');
       }
       const previous = verifyStorageKey(source, masterKey, bookingKey(masterKey), { initialize: false });
-      if (previous !== protectionMode(recipient)) throw new Error('Проверьте режим защиты контактов исходной базы.');
-      await backup(source, stagingFile);
+      if (previous !== protectionMode(masterKey, recipient)) throw new Error('Проверьте режим защиты контактов исходной базы.');
+      source.prepare('VACUUM INTO ?').run(stagingFile);
     } finally {
       source.close();
     }
@@ -217,6 +258,66 @@ export async function createBackup(dataDir, masterKey, destination, recipient = 
 
 const verifierContext = 'tihaya-forma:storage-verifier:v1';
 
+export function databaseUsesKey(dataDir, masterKey) {
+  const path = join(dataDir, 'studio.sqlite');
+  checkDatabaseFiles(path);
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 5000, defensive: true, allowExtension: false });
+  try {
+    db.exec('PRAGMA trusted_schema = OFF');
+    const verifier = db.prepare('SELECT ciphertext FROM key_verifier WHERE id = 1').get();
+    if (!verifier) throw new Error('В базе отсутствует проверочный шифротекст.');
+    try { unseal(verifier.ciphertext, verifierContext, bookingKey(masterKey)); }
+    catch { return false; }
+    return true;
+  } finally { db.close(); }
+}
+
+export async function rotateDatabaseKey(dataDir, oldKey, newKey, recipient) {
+  if (databaseUsesKey(dataDir, newKey)) return;
+  const { db, vault } = await openDatabase(dataDir, oldKey, { recipient });
+  const next = contactVault(newKey, recipient);
+  try {
+    transaction(db, () => {
+      verifyStorageKey(db, oldKey, vault.key, { initialize: false });
+      verifyHistory(db, vault.key);
+      db.exec('DELETE FROM sessions');
+      const read = db.prepare('SELECT * FROM bookings WHERE id > ? ORDER BY id LIMIT 200');
+      const update = db.prepare('UPDATE bookings SET contact_ciphertext = ?, integrity_tag = ? WHERE id = ?');
+      let after = '';
+      for (let rows = read.all(after); rows.length; rows = read.all(after)) {
+        for (const row of rows) {
+          verifyBooking(vault, row);
+          const context = storedContactContext(row.id, row.recipient_id);
+          row.contact_ciphertext = seal(unseal(row.contact_ciphertext, context, vault.key), context, next.key);
+          update.run(row.contact_ciphertext, bookingTag(next, row), row.id);
+          after = row.id;
+        }
+      }
+      const insert = db.prepare(`INSERT INTO admins
+        (username, password_salt, password_ciphertext, otp_ciphertext, last_step, identity_ciphertext) VALUES (?, ?, ?, ?, ?, ?)`);
+      const move = db.prepare('UPDATE booking_history SET username = ? WHERE username = ?');
+      const moveCodes = db.prepare('UPDATE recovery_codes SET username = ? WHERE username = ?');
+      const remove = db.prepare('DELETE FROM admins WHERE username = ?');
+      for (const row of db.prepare('SELECT * FROM admins').all()) {
+        const name = unseal(row.identity_ciphertext, row.username, adminIdentityKey(oldKey));
+        const ref = adminLookup(newKey, name);
+        const otp = seal(unseal(row.otp_ciphertext, row.username, oldKey), ref, newKey);
+        const hash = unseal(row.password_ciphertext, passwordContext(row.username, row.password_salt, row.otp_ciphertext), passwordKey(oldKey));
+        insert.run(ref, row.password_salt, seal(hash, passwordContext(ref, row.password_salt, otp), passwordKey(newKey)),
+          otp, row.last_step, seal(name, ref, adminIdentityKey(newKey)));
+        move.run(ref, row.username);
+        moveCodes.run(ref, row.username);
+        remove.run(row.username);
+      }
+      rebuildHistory(db, next.key);
+      db.prepare("UPDATE protected_state SET value = ? WHERE name = 'traffic'")
+        .run(seal(vault.trafficKey.toString('hex'), 'traffic', next.key));
+      db.prepare('UPDATE key_verifier SET ciphertext = ? WHERE id = 1')
+        .run(seal(protectionMode(newKey, recipient), verifierContext, next.key));
+    });
+  } finally { db.close(); }
+}
+
 function verifyStorageKey(db, masterKey, contactsKey, { initialize = true } = {}) {
   const verifier = db.prepare('SELECT ciphertext FROM key_verifier WHERE id = 1').get();
   if (!verifier && !initialize) throw new Error('Сначала откройте исходную базу актуальной версией приложения.');
@@ -230,28 +331,35 @@ function verifyStorageKey(db, masterKey, contactsKey, { initialize = true } = {}
   return 'ready';
 }
 
-const protectionMode = recipient => 'ready:v2:' + (recipient?.id ?? 'local');
+const protectionMode = (master, recipient) => `ready:v3:${keyId(master)}:${recipient ? 'offline' : 'local'}`;
 
-async function migrateProtection(db, vault, previous) {
-  const next = protectionMode(vault.recipient);
+async function migrateProtection(db, vault, previous, master) {
+  const next = protectionMode(master, vault.recipient);
+  const v3 = previous.startsWith('ready:v3:');
   const hasTags = db.prepare('PRAGMA table_info(bookings)').all().some(column => column.name === 'integrity_tag');
-  if (previous === next && hasTags) return;
-  if (previous !== 'ready' && !(previous === protectionMode(null) && hasTags && vault.recipient)) {
-    throw new Error('База требует исходный открытый ключ для заявок и прежний режим защиты.');
+  const hasRecipient = db.prepare('PRAGMA table_info(bookings)').all().some(column => column.name === 'recipient_id');
+  if (previous === next && hasTags && hasRecipient) return;
+  const mode = /^ready:v[23]:(?:[a-f0-9]{32}:)?(local|offline|[a-f0-9]{64})$/.exec(previous)?.[1];
+  if ((previous !== 'ready' && (!mode || !hasTags || (v3 && !hasRecipient)))
+      || (mode && mode !== 'local' && !vault.recipient)) {
+    throw new Error('База требует открытый ключ для заявок и прежний режим защиты.');
   }
   if (!hasTags) db.exec("ALTER TABLE bookings ADD COLUMN integrity_tag BLOB NOT NULL DEFAULT X''");
-  const update = db.prepare('UPDATE bookings SET contact_ciphertext = ?, integrity_tag = ? WHERE id = ?');
+  if (!hasRecipient) db.exec('ALTER TABLE bookings ADD COLUMN recipient_id TEXT');
+  const update = db.prepare('UPDATE bookings SET contact_ciphertext = ?, integrity_tag = ?, recipient_id = ? WHERE id = ?');
   const batch = db.prepare('SELECT * FROM bookings WHERE id > ? ORDER BY id LIMIT 100');
   let after = '';
   for (let rows = batch.all(after); rows.length; rows = batch.all(after)) {
     for (const row of rows) {
-      if (previous !== 'ready') verifyBooking(vault, row);
-      const contacts = JSON.parse(unseal(row.contact_ciphertext, contactContext(row.id), vault.key));
-      if (vault.recipient) {
+      if (previous !== 'ready') verifyBooking(vault, row, !v3);
+      row.recipient_id = v3 ? row.recipient_id : (mode && mode !== 'local' ? mode : null);
+      if (vault.recipient && !row.recipient_id) {
+        const contacts = JSON.parse(unseal(row.contact_ciphertext, contactContext(row.id), vault.key));
+        row.recipient_id = vault.recipient.id;
         const envelope = await encryptForRecipient(vault.recipient, { ...contacts, id: row.id });
         row.contact_ciphertext = storeContact(vault, { id: row.id, envelope });
       }
-      update.run(row.contact_ciphertext, bookingTag(vault, row), row.id);
+      update.run(row.contact_ciphertext, bookingTag(vault, row), row.recipient_id, row.id);
       after = row.id;
     }
   }
@@ -323,15 +431,42 @@ export function listWorkshops(db) {
   return db.prepare('SELECT slug, title, description, duration, price FROM workshops ORDER BY position').all();
 }
 
+export function purgeBookings(db, vault, before) {
+  return transaction(db, () => {
+    verifyHistory(db, vault.key);
+    db.prepare('DELETE FROM booking_history WHERE booking_id IN (SELECT id FROM bookings WHERE created_at < ?)').run(before);
+    const result = db.prepare('DELETE FROM bookings WHERE created_at < ?').run(before);
+    if (result.changes) rebuildHistory(db, vault.key);
+    return result.changes;
+  });
+}
+
+export function exportBookings(db, vault) {
+  db.exec('BEGIN');
+  try {
+    verifyHistory(db, vault.key);
+    const bookings = db.prepare('SELECT * FROM bookings ORDER BY created_at, id').all();
+    for (const row of bookings) verifyBooking(vault, row);
+    const history = db.prepare('SELECT * FROM booking_history ORDER BY id').all();
+    db.exec('COMMIT');
+    return { format: 1, bookings: bookings.map(row => ({ ...row, integrity_tag: Buffer.from(row.integrity_tag).toString('hex') })), history };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export function insertBooking(db, vault, booking) {
   const { id, workshop, guests, status = 'new', createdAt = Date.now() } = booking;
   const contactCiphertext = storeContact(vault, booking);
-  const tag = bookingTag(vault, { id, workshop, guests, status, version: 1, created_at: createdAt, contact_ciphertext: contactCiphertext });
-  return db.prepare(`INSERT INTO bookings (id, workshop, guests, contact_ciphertext, status, created_at, integrity_tag)
-    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`).run(id, workshop, guests, contactCiphertext, status, createdAt, tag).changes;
+  const recipientId = vault.recipient?.id ?? null;
+  const tag = bookingTag(vault, { id, workshop, guests, status, version: 1, created_at: createdAt,
+    contact_ciphertext: contactCiphertext, recipient_id: recipientId });
+  return db.prepare(`INSERT INTO bookings (id, workshop, guests, contact_ciphertext, status, created_at, integrity_tag, recipient_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`).run(id, workshop, guests, contactCiphertext, status, createdAt, tag, recipientId).changes;
 }
 
-export async function insertPublicBooking(db, vault, booking, now = Date.now()) {
+export async function insertPublicBooking(db, vault, booking, now = Date.now(), source = null) {
   const envelope = vault.recipient ? await encryptForRecipient(vault.recipient, booking) : null;
   return transaction(db, () => {
     const readBudget = db.prepare(`SELECT created_at FROM bookings WHERE created_at > ?
@@ -340,11 +475,16 @@ export async function insertPublicBooking(db, vault, booking, now = Date.now()) 
     const dailyWindow = 24 * 60 * 60 * 1000;
     const short = readBudget.get(now - shortWindow, 159);
     const daily = readBudget.get(now - dailyWindow, 999);
-    if (short || daily) {
-      const until = Math.max(short ? short.created_at + shortWindow : 0, daily ? daily.created_at + dailyWindow : 0);
+    db.prepare('DELETE FROM booking_sources WHERE created_at <= ?').run(now - dailyWindow);
+    const sourceDaily = source && db.prepare(`SELECT created_at FROM booking_sources WHERE source = ?
+      ORDER BY created_at DESC LIMIT 1 OFFSET 119`).get(source);
+    if (short || daily || sourceDaily) {
+      const until = Math.max(short ? short.created_at + shortWindow : 0, daily ? daily.created_at + dailyWindow : 0,
+        sourceDaily ? sourceDaily.created_at + dailyWindow : 0);
       return Math.ceil((until - now) / 1000);
     }
     if (!insertBooking(db, vault, { ...booking, envelope, createdAt: now })) throw new Error('Booking identifier already exists');
+    if (source) db.prepare('INSERT INTO booking_sources (source, created_at) VALUES (?, ?)').run(source, now);
     return 0;
   });
 }
@@ -376,6 +516,7 @@ export function activeSession(db, key, hash, ip, now = Date.now(), renew = false
 }
 
 export function listBookings(db, vault, status, page) {
+  verifyHistory(db, vault.key);
   const counts = { new: 0, confirmed: 0, declined: 0 };
   for (const row of db.prepare('SELECT status, count(*) AS total FROM bookings GROUP BY status').all()) {
     counts[row.status] = row.total;
@@ -417,12 +558,12 @@ export function changeStatus(db, vault, sessionKey, id, status, version, session
     const current = db.prepare('SELECT * FROM bookings WHERE id = ?').get(id);
     if (!current) return { error: 404 };
     verifyBooking(vault, current);
+    verifyHistory(db, vault.key);
     if (current.version !== version) return { error: 409 };
     if (current.status === status) return { id, status, version };
     const tag = bookingTag(vault, { ...current, status, version: version + 1 });
     db.prepare('UPDATE bookings SET status = ?, version = version + 1, integrity_tag = ? WHERE id = ?').run(status, tag, id);
-    db.prepare('INSERT INTO booking_history (booking_id, username, from_status, to_status, changed_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, session.username, current.status, status, Date.now());
+    appendHistory(db, vault.key, { bookingId: id, username: session.username, from: current.status, to: status, at: Date.now() });
     return { id, status, version: version + 1 };
   });
 }
