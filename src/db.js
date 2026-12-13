@@ -42,10 +42,18 @@ foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
 function checkWindowsAcl(path, isDirectory, created = false) {
   if (process.platform !== 'win32') return;
   const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // Keep the Windows profile and runtime settings PowerShell needs without passing application secrets.
+  const env = {};
+  for (const name of ['SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'Path', 'PATHEXT', 'TEMP', 'TMP',
+    'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
+    'ProgramData', 'ALLUSERSPROFILE', 'PUBLIC', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
+    'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS']) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
+  }
   const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsAcl, 'utf16le').toString('base64')],
-    { windowsHide: true, timeout: 10000, env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP,
-      TMP: process.env.TMP, USERPROFILE: process.env.USERPROFILE, PSModulePath: join(dirname(shell), 'Modules'), FORMA_ACL_PATH: path,
+    { windowsHide: true, timeout: 10000, env: { ...env, PSModulePath: join(dirname(shell), 'Modules'), FORMA_ACL_PATH: path,
       FORMA_ACL_DIRECTORY: isDirectory ? '1' : '0', FORMA_ACL_CREATE: created ? '1' : '0' } });
+  if (result.error?.code === 'ETIMEDOUT') throw new Error('Время проверки прав Windows ACL истекло.');
   if (result.status !== 0) throw new Error('Проверьте Windows ACL: APP_DATA_DIR должен быть приватным каталогом текущей учётной записи.');
 }
 
