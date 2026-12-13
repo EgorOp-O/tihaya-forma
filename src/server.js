@@ -4,13 +4,15 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig } from './config.js';
-import { changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
+import { activeSession, changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
 import { cookie, csrfMatches, currentSession, getOtpKey, login, reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter } from './limits.js';
 import { sessionKey } from './secrets.js';
+import { loadTls } from './tls.js';
 import * as views from './views.js';
 
 const config = loadConfig();
+const tls = config.production ? loadTls(config) : null;
 const otpKey = getOtpKey(config);
 const { db, contactsKey } = openDatabase(config.dataDir, otpKey, { server: true });
 const sessionIntegrityKey = sessionKey(otpKey);
@@ -22,7 +24,11 @@ const assets = new Map([
   ['handbuilding.webp', 'image/webp'], ['glazing.webp', 'image/webp'],
 ].map(([file, type]) => [`/assets/${file}`, { type, body: readFileSync(new URL(`../public/${file}`, import.meta.url)) }]));
 
-const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const csp = [
+  "default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self'", "connect-src 'self'",
+  "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "worker-src 'none'",
+  "require-trusted-types-for 'script'", "trusted-types 'none'",
+].join('; ');
 const proxyHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
 const bookingId = /^[a-f0-9]{16}$/;
 const takeBookingAttempt = createBookingLimiter();
@@ -196,7 +202,7 @@ async function adminApi(req, res, path, query, ip) {
   if (!session) throw new RequestError(401, 'Войдите в панель администратора.');
   if (path === '/api/admin/session') {
     requireMethod(req, res, 'GET');
-    return json(res, 200, { username: session.username, csrf: session.csrf });
+    return json(res, 200, { username: session.username, csrf: session.csrf, remainingMs: Math.max(0, session.idleUntil - Date.now()) });
   }
   if (path === '/api/admin/logout') {
     requireMethod(req, res, 'POST');
@@ -212,7 +218,10 @@ async function adminApi(req, res, path, query, ip) {
     const status = query.get('status') ?? '';
     const page = query.get('page') ?? '1';
     if ((status && !statuses.includes(status)) || !/^[1-9][0-9]{0,5}$/.test(page)) throw inputError('Проверьте фильтр и номер страницы.');
-    return json(res, 200, listBookings(db, contactsKey, status, Number(page)));
+    const active = activeSession(db, sessionIntegrityKey, session.hash, ip, Date.now(), true);
+    if (!active) throw new RequestError(401, 'Войдите в панель администратора.');
+    const result = listBookings(db, contactsKey, status, Number(page));
+    return json(res, 200, { ...result, remainingMs: Math.max(0, active.idleUntil - Date.now()) });
   }
   const parts = path.split('/');
   if (parts.length === 5 && parts[3] === 'bookings' && bookingId.test(parts[4])) {
@@ -270,7 +279,7 @@ async function handle(req, res) {
     if (path === '/admin') return html(res, 200, views.admin(currentSession(db, sessionIntegrityKey, config, req, ip)));
     const asset = assets.get(path);
     if (asset) {
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cache-Control', asset.type.startsWith('image/') ? 'public, max-age=3600' : 'no-cache');
       return send(res, 200, asset.type, asset.body);
     }
     const render = pages.get(path);
@@ -292,8 +301,8 @@ async function handle(req, res) {
 
 const options = { maxHeaderSize: 8192, headersTimeout: 8000, requestTimeout: 12000, shouldUpgradeCallback: () => false,
   connectionsCheckingInterval: 1000, keepAliveTimeout: 3000 };
-const server = config.production ? https.createServer({ ...options, minVersion: 'TLSv1.2', handshakeTimeout: 8000,
-  cert: readFileSync(config.tlsCert), key: readFileSync(config.tlsKey) }, handle) : http.createServer(options, handle);
+const server = config.production ? https.createServer({ ...options, ...tls, minVersion: 'TLSv1.2', handshakeTimeout: 8000 },
+  handle) : http.createServer(options, handle);
 server.maxRequestsPerSocket = 100;
 server.maxConnections = 256;
 server.setTimeout(15000, socket => socket.destroy());

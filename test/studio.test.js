@@ -12,7 +12,8 @@ import { test } from 'node:test';
 import { Secret, TOTP } from 'otpauth';
 import { canonicalIp, loadConfig } from '../src/config.js';
 import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
-import { openDatabase } from '../src/db.js';
+import { openDatabase, privateDir } from '../src/db.js';
+import { loadTls } from '../src/tls.js';
 
 async function availablePort() {
   const listener = net.createServer();
@@ -64,6 +65,8 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
       const response = await request(path);
       assert.equal(response.status, 200, path);
       assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+      assert.match(response.headers.get('content-security-policy'), /require-trusted-types-for 'script'/);
+      assert.match(response.headers.get('content-security-policy'), /trusted-types 'none'/);
       assert.match(await response.text(), /<html lang="ru">/);
     }
     const catalog = await request('/api/workshops');
@@ -146,13 +149,15 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal(direct.includes(Buffer.from(credentials.password)), false);
     assert.equal(direct.includes(Buffer.from(credentials.otpSecret)), false);
     const session = await request('/api/admin/session', { headers: { Cookie } });
-    const { csrf } = await session.json();
+    const { csrf, remainingMs } = await session.json();
+    assert.ok(remainingMs > 0 && remainingMs <= 600000);
     assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
     const antiCsrf = { Cookie, 'X-CSRF-Token': csrf };
 
     const adminBookings = await request('/api/admin/bookings?status=new', { headers: { Cookie } });
     assert.equal(adminBookings.headers.get('cache-control'), 'no-store');
     const page = await adminBookings.json();
+    assert.ok(page.remainingMs > 0 && page.remainingMs <= 600000);
     assert.equal(page.counts.new, 1);
     assert.equal(page.bookings[0].email, booking.email);
     assert.equal(page.bookings[0].name, booking.name);
@@ -198,7 +203,9 @@ test('production HTTPS exposes public pages and closes admin routes to other IPs
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-tls-'));
   t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
   const cert = join(directory, 'cert.pem');
-  const key = join(directory, 'tls.key');
+  const secrets = join(directory, 'secrets');
+  privateDir(secrets);
+  const key = join(secrets, 'tls.key');
   const generated = spawnSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '1',
     '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert],
   { windowsHide: true, encoding: 'utf8', timeout: 15000 });
@@ -206,7 +213,10 @@ test('production HTTPS exposes public pages and closes admin routes to other IPs
   const origin = `https://127.0.0.1:${await availablePort()}`;
   const env = { ...process.env, APP_MODE: 'production', APP_ORIGIN: origin, APP_BIND: '127.0.0.1',
     APP_DATA_DIR: join(directory, 'storage'), ADMIN_IP: '192.0.2.1', TLS_CERT_FILE: cert, TLS_KEY_FILE: key,
-    OTP_ENCRYPTION_KEY: 'aa'.repeat(32) };
+    OTP_ENCRYPTION_KEY: 'aa'.repeat(32), OTP_ENCRYPTION_KEY_FILE: '' };
+  const config = loadConfig(env);
+  assert.throws(() => loadTls({ ...config, origin: new URL('https://studio.example.com') }), /APP_ORIGIN/);
+  assert.throws(() => loadTls(config, Date.now() + 2 * 86400000), /срок действия/);
   const ca = await readFile(cert);
   const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
   let diagnostics = '';

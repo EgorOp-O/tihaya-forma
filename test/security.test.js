@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { getOtpKey, provisionAdmin, reserveLoginAttempt } from '../src/auth.js';
+import { createStorageKey, getOtpKey, provisionAdmin, reserveLoginAttempt } from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
-import { activeSession, changeStatus, insertBooking, insertPublicBooking, listBookings, openDatabase, saveSession, transaction } from '../src/db.js';
+import { activeSession, changeStatus, insertBooking, insertPublicBooking, listBookings, openDatabase, privateDir, saveSession, transaction } from '../src/db.js';
 import { createBookingLimiter } from '../src/limits.js';
 import { bookingKey, seal, sessionKey, unseal } from '../src/secrets.js';
 
@@ -49,6 +49,51 @@ test('data directory cannot resolve through an alias into the repository', async
   const alias = join(directory, 'project');
   await symlink(fileURLToPath(new URL('../', import.meta.url)), alias, process.platform === 'win32' ? 'junction' : 'dir');
   assert.throws(() => loadConfig({ APP_MODE: 'local', APP_DATA_DIR: join(alias, 'private-data') }), /вне репозитория/);
+});
+
+test('production encryption key can be mounted separately and must be private', async t => {
+  const directory = await temporaryDirectory(t);
+  const secrets = join(directory, 'secrets');
+  privateDir(secrets);
+  const path = join(secrets, 'storage.key');
+  const env = {
+    APP_MODE: 'production', APP_ORIGIN: 'https://studio.example.com', ADMIN_IP: '192.0.2.1',
+    APP_DATA_DIR: join(directory, 'data'), TLS_CERT_FILE: 'cert', TLS_KEY_FILE: 'key',
+    OTP_ENCRYPTION_KEY_FILE: path,
+  };
+  const config = loadConfig(env);
+  createStorageKey(config);
+  const key = getOtpKey(config);
+  assert.equal(key.length, 32);
+  assert.throws(() => createStorageKey(config), { code: 'EEXIST' });
+  assert.ok(getOtpKey(config).equals(key));
+  await writeFile(path, key.toString('hex') + '\n', { mode: 0o600 });
+  assert.ok(getOtpKey(loadConfig(env)).equals(key));
+  assert.ok(getOtpKey(loadConfig({ ...env, OTP_ENCRYPTION_KEY_FILE: '', OTP_ENCRYPTION_KEY: key.toString('hex') })).equals(key));
+  assert.throws(() => loadConfig({ ...env, OTP_ENCRYPTION_KEY: key.toString('hex') }), /только/);
+  assert.throws(() => getOtpKey(loadConfig({ ...env, APP_DATA_DIR: secrets })), /отдельно/);
+  await writeFile(path, 'invalid');
+  assert.throws(() => getOtpKey(loadConfig(env)), /64 hex/);
+  if (process.platform !== 'win32') {
+    await chmod(path, 0o644);
+    assert.throws(() => getOtpKey(loadConfig(env)), /разрешения/);
+  }
+});
+
+test('opening a local database with a missing key requires recovery and never substitutes another key', async t => {
+  const directory = await temporaryDirectory(t);
+  const config = localConfig(directory);
+  const key = getOtpKey(config);
+  const storage = openDatabase(config.dataDir, key);
+  storage.db.close();
+  const path = join(config.dataDir, 'otp.key');
+  const backup = join(directory, 'saved.key');
+  await rename(path, backup);
+  assert.throws(() => getOtpKey(config), /Восстановите исходный/);
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  await rename(backup, path);
+  const reopened = openDatabase(config.dataDir, getOtpKey(config));
+  reopened.db.close();
 });
 
 test('login attempts remain limited after the database reopens', async t => {
@@ -109,12 +154,27 @@ test('administrative session is signed, bound to its IP and expires on schedule'
     const ip = '192.0.2.1';
     const now = Date.now();
     saveSession(db, key, { hash, username, ip, expiresAt: now + 60000 });
-    assert.deepEqual(activeSession(db, key, hash, ip, now), { hash, username });
+    assert.deepEqual(activeSession(db, key, hash, ip, now), { hash, username, idleUntil: now + 60000 });
     assert.equal(activeSession(db, key, hash, '192.0.2.2', now), null);
     assert.equal(activeSession(db, key, hash, ip, now + 60000), null);
     db.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(now + 120000, hash);
     assert.equal(activeSession(db, key, hash, ip, now), null);
     assert.deepEqual(changeStatus(db, key, '0123456789abcdef', 'confirmed', 1, { hash, username }, ip), { error: 401 });
+    const second = randomBytes(32).toString('hex');
+    const minute = 60000;
+    const expiresAt = now + 30 * minute;
+    saveSession(db, key, { hash: second, username, ip, expiresAt }, now);
+    assert.equal(activeSession(db, key, second, ip, now + 9 * minute).idleUntil, now + 10 * minute);
+    assert.equal(activeSession(db, key, second, ip, now + 10 * minute, true), null);
+    const third = randomBytes(32).toString('hex');
+    saveSession(db, key, { hash: third, username, ip, expiresAt }, now);
+    for (const elapsed of [9, 18, 27]) {
+      const active = activeSession(db, key, third, ip, now + elapsed * minute, true);
+      assert.equal(active.idleUntil, Math.min(expiresAt, now + (elapsed + 10) * minute));
+    }
+    assert.equal(activeSession(db, key, third, ip, expiresAt, true), null);
+    db.prepare('UPDATE sessions SET idle_until = ? WHERE token_hash = ?').run(expiresAt, second);
+    assert.equal(activeSession(db, key, second, ip, now), null);
   } finally {
     db.close();
   }
@@ -132,6 +192,7 @@ test('migration preserves bookings and audit history while removing plaintext co
     legacy.exec(`
       PRAGMA secure_delete = OFF;
       DELETE FROM key_verifier;
+      ALTER TABLE sessions DROP COLUMN idle_until;
       ALTER TABLE sessions DROP COLUMN integrity_tag;
       ALTER TABLE bookings DROP COLUMN contact_ciphertext;
       ALTER TABLE bookings ADD COLUMN name TEXT NOT NULL DEFAULT '';

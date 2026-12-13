@@ -1,0 +1,22 @@
+import { createPrivateKey, X509Certificate } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import { isIP } from 'node:net';
+import { assertPrivateLocation } from './config.js';
+import { privateFile } from './db.js';
+
+export function loadTls(config, now = Date.now()) {
+  const keyPath = realpathSync(config.tlsKey);
+  assertPrivateLocation(keyPath);
+  privateFile(keyPath);
+  const cert = readFileSync(config.tlsCert);
+  const key = readFileSync(keyPath);
+  const leaf = new X509Certificate(cert);
+  if (!(leaf.validFromDate.getTime() <= now && now < leaf.validToDate.getTime())) {
+    throw new Error('Проверьте срок действия TLS-сертификата и системное время.');
+  }
+  const host = config.origin.hostname.replace(/^\[|\]$/g, '');
+  const matches = isIP(host) ? leaf.checkIP(host) : leaf.checkHost(host, { subject: 'never', partialWildcards: false });
+  if (!matches) throw new Error('TLS-сертификат не соответствует APP_ORIGIN.');
+  if (!leaf.checkPrivateKey(createPrivateKey(key))) throw new Error('TLS-ключ не соответствует сертификату.');
+  return { cert, key };
+}

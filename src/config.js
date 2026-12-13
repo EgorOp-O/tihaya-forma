@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const project = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 
-function resolveStoragePath(path) {
+export function resolveStoragePath(path) {
   try { return realpathSync(path); }
   catch (error) {
     const parent = dirname(path);
@@ -18,7 +18,7 @@ function resolveStoragePath(path) {
 export function assertPrivateLocation(path) {
   const fromProject = relative(project, resolveStoragePath(path));
   if (!fromProject || (!isAbsolute(fromProject) && fromProject !== '..' && !fromProject.startsWith(`..${sep}`))) {
-    throw new Error('Каталог данных должен находиться вне репозитория.');
+    throw new Error('Приватные файлы и каталог данных должны находиться вне репозитория.');
   }
 }
 
@@ -64,12 +64,23 @@ export function loadConfig(env = process.env) {
   }
   const dataDir = resolve(env.APP_DATA_DIR || join(root, 'TihayaForma', mode));
   assertPrivateLocation(dataDir);
-  if (production && (!env.TLS_CERT_FILE || !env.TLS_KEY_FILE || !/^[a-f0-9]{64}$/i.test(env.OTP_ENCRYPTION_KEY ?? ''))) {
-    throw new Error('Для production нужны TLS_CERT_FILE, TLS_KEY_FILE и OTP_ENCRYPTION_KEY (64 hex-символа).');
+  if (production) {
+    if (!env.TLS_CERT_FILE || !env.TLS_KEY_FILE) {
+      throw new Error('Для production нужны TLS_CERT_FILE и TLS_KEY_FILE.');
+    }
+    if (env.OTP_ENCRYPTION_KEY_FILE) {
+      if (env.OTP_ENCRYPTION_KEY || !isAbsolute(env.OTP_ENCRYPTION_KEY_FILE)) {
+        throw new Error('Укажите только абсолютный путь OTP_ENCRYPTION_KEY_FILE или только OTP_ENCRYPTION_KEY.');
+      }
+      assertPrivateLocation(env.OTP_ENCRYPTION_KEY_FILE);
+    } else if (!/^[a-f0-9]{64}$/i.test(env.OTP_ENCRYPTION_KEY ?? '')) {
+      throw new Error('Укажите OTP_ENCRYPTION_KEY_FILE или OTP_ENCRYPTION_KEY (64 hex-символа).');
+    }
   }
   return Object.freeze({ production, origin, adminIp, bind, dataDir,
     port: Number(origin.port || (production ? 443 : 80)),
     tlsCert: env.TLS_CERT_FILE, tlsKey: env.TLS_KEY_FILE,
-    otpKey: production ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
+    otpKeyFile: production ? env.OTP_ENCRYPTION_KEY_FILE : null,
+    otpKey: production && env.OTP_ENCRYPTION_KEY ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
     cookieName: production ? '__Host-forma_session' : 'forma_session' });
 }

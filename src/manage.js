@@ -1,4 +1,4 @@
-import { getOtpKey, provisionAdmin, usernameFormat } from './auth.js';
+import { createStorageKey, getOtpKey, provisionAdmin, usernameFormat } from './auth.js';
 import { loadConfig } from './config.js';
 import { insertBooking, openDatabase, transaction } from './db.js';
 
@@ -6,7 +6,10 @@ const [action, username] = process.argv.slice(2);
 let db;
 try {
   const config = loadConfig();
-  if (action === 'seed') {
+  if (action === 'key:create') {
+    createStorageKey(config);
+    console.log('Ключ сохранён в OTP_ENCRYPTION_KEY_FILE. Сделайте отдельную защищённую резервную копию.');
+  } else if (action === 'seed') {
     if (config.production) throw new Error('Демонстрационные заявки доступны в локальном режиме.');
     const storage = openDatabase(config.dataDir, getOtpKey(config));
     db = storage.db;

@@ -103,14 +103,15 @@ paths:
       security: [{localSession: []}, {productionSession: []}]
       responses:
         '200':
-          description: Действующая сессия
+          description: Действующая сессия. Проверка не продлевает срок.
           content:
             application/json:
               schema:
                 type: object
-                required: [username, csrf]
+                required: [username, csrf, remainingMs]
                 properties:
                   username: {type: string}
+                  remainingMs: {$ref: '#/components/schemas/RemainingMs'}
                   csrf: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
@@ -156,9 +157,10 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [bookings, counts, total, page, pageSize]
+                required: [bookings, counts, total, page, pageSize, remainingMs]
                 properties:
                   bookings: {type: array, items: {$ref: '#/components/schemas/Booking'}}
+                  remainingMs: {$ref: '#/components/schemas/RemainingMs'}
                   counts:
                     type: object
                     required: [new, confirmed, declined]
@@ -238,6 +240,11 @@ components:
       required: true
       schema: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
   schemas:
+    RemainingMs:
+      type: integer
+      minimum: 0
+      maximum: 600000
+      description: Оставшееся время сессии в миллисекундах с учётом бездействия и общего срока.
     Error:
       type: object
       required: [error]

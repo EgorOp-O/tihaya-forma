@@ -8,8 +8,8 @@ export function sessionKey(masterKey) {
   return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:admin-session:v1', 32));
 }
 
-export function sessionTag(key, { hash, username, ip, expiresAt }) {
-  return createHmac('sha256', key).update(JSON.stringify([hash, username, ip, expiresAt])).digest();
+export function sessionTag(key, { hash, username, ip, expiresAt, idleUntil }) {
+  return createHmac('sha256', key).update(JSON.stringify([hash, username, ip, expiresAt, idleUntil])).digest();
 }
 
 export function validSessionTag(key, session) {

@@ -1,8 +1,10 @@
 import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { Secret, TOTP } from 'otpauth';
+import { assertPrivateLocation, resolveStoragePath } from './config.js';
 import { activeSession, privateDir, privateFile, saveSession, transaction } from './db.js';
 import { seal, unseal } from './secrets.js';
 
@@ -15,12 +17,57 @@ const loginWindow = 10 * 60 * 1000;
 const maxAttempts = 6;
 export const usernameFormat = /^[a-z0-9][a-z0-9_-]{2,31}$/;
 
+function validateStoragePath(config) {
+  const path = resolveStoragePath(config.otpKeyFile);
+  assertPrivateLocation(path);
+  const fromData = relative(resolveStoragePath(config.dataDir), path);
+  if (!isAbsolute(fromData) && fromData !== '..' && !fromData.startsWith(`..${sep}`)) {
+    throw new Error('Храните OTP_ENCRYPTION_KEY_FILE отдельно от базы.');
+  }
+}
+
+export function createStorageKey(config) {
+  if (!config.production || !config.otpKeyFile) throw new Error('Укажите APP_MODE=production и OTP_ENCRYPTION_KEY_FILE.');
+  validateStoragePath(config);
+  if (existsSync(join(config.dataDir, 'studio.sqlite'))) {
+    throw new Error('База уже существует. Используйте её исходный ключ.');
+  }
+  privateDir(dirname(config.otpKeyFile));
+  writeFileSync(config.otpKeyFile, randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o600 });
+  privateFile(config.otpKeyFile);
+}
+
+function needsExistingKey(dataDir) {
+  const path = join(dataDir, 'studio.sqlite');
+  if (!existsSync(path)) return false;
+  privateFile(path);
+  const database = new DatabaseSync(path, { readOnly: true, defensive: true, allowExtension: false });
+  try {
+    database.exec('PRAGMA trusted_schema = OFF');
+    const tables = database.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(row => row.name);
+    return tables.includes('key_verifier') || (tables.includes('admins') && Boolean(database.prepare('SELECT 1 FROM admins LIMIT 1').get()));
+  } finally {
+    database.close();
+  }
+}
+
 export function getOtpKey(config) {
   if (config.otpKey) return config.otpKey;
+  if (config.production) {
+    validateStoragePath(config);
+    const path = realpathSync(config.otpKeyFile);
+    privateFile(path);
+    const encoded = readFileSync(path, 'utf8');
+    if (!/^[a-f0-9]{64}(?:\r?\n)?$/i.test(encoded)) throw new Error('В файле ключа ожидаются 64 hex-символа.');
+    return Buffer.from(encoded.trim(), 'hex');
+  }
   privateDir(config.dataDir);
   const path = join(config.dataDir, 'otp.key');
-  try { writeFileSync(path, randomBytes(32), { flag: 'wx', mode: 0o600 }); }
-  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  if (!existsSync(path)) {
+    if (needsExistingKey(config.dataDir)) throw new Error('Восстановите исходный otp.key для существующей базы.');
+    try { writeFileSync(path, randomBytes(32), { flag: 'wx', mode: 0o600 }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
   privateFile(path);
   const key = readFileSync(path);
   if (key.length !== 32) throw new Error('Повреждён локальный ключ шифрования.');
@@ -84,7 +131,7 @@ export async function login(db, otpKey, sessionKey, ip, { username, password, co
       .run(step, username, step, admin.password_hash).changes;
     if (!consumed) return null;
     const token = randomBytes(32).toString('base64url');
-    db.prepare('DELETE FROM sessions WHERE expires_at <= ? OR username = ?').run(timestamp, username);
+    db.prepare('DELETE FROM sessions WHERE idle_until <= ? OR username = ?').run(timestamp, username);
     saveSession(db, sessionKey, { hash: hashToken(token), username, ip, expiresAt: timestamp + sessionSeconds * 1000 });
     db.exec('DELETE FROM login_attempts');
     return token;

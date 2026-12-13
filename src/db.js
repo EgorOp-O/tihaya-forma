@@ -13,6 +13,7 @@ const workshops = [
 
 export const statuses = ['new', 'confirmed', 'declined'];
 export const pageSize = 20;
+const idleTimeout = 10 * 60 * 1000;
 
 const windowsAcl = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -42,7 +43,8 @@ function checkWindowsAcl(path, isDirectory, created = false) {
   if (process.platform !== 'win32') return;
   const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsAcl, 'utf16le').toString('base64')],
-    { windowsHide: true, timeout: 10000, env: { ...process.env, PSModulePath: join(dirname(shell), 'Modules'), FORMA_ACL_PATH: path,
+    { windowsHide: true, timeout: 10000, env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP,
+      TMP: process.env.TMP, USERPROFILE: process.env.USERPROFILE, PSModulePath: join(dirname(shell), 'Modules'), FORMA_ACL_PATH: path,
       FORMA_ACL_DIRECTORY: isDirectory ? '1' : '0', FORMA_ACL_CREATE: created ? '1' : '0' } });
   if (result.status !== 0) throw new Error('Проверьте Windows ACL: APP_DATA_DIR должен быть приватным каталогом текущей учётной записи.');
 }
@@ -104,7 +106,8 @@ export function openDatabase(dataDir, masterKey, { server = false } = {}) {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS sessions (
           token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES admins(username),
-          ip TEXT NOT NULL, expires_at INTEGER NOT NULL, integrity_tag BLOB NOT NULL
+          ip TEXT NOT NULL, expires_at INTEGER NOT NULL, integrity_tag BLOB NOT NULL,
+          idle_until INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS sessions_user ON sessions(username);
         CREATE TABLE IF NOT EXISTS login_attempts (
@@ -121,8 +124,12 @@ export function openDatabase(dataDir, masterKey, { server = false } = {}) {
       `);
       verifyStorageKey(db, masterKey, contactsKey);
       migrateContacts(db, contactsKey);
-      if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'integrity_tag')) {
+      const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all().map(column => column.name);
+      if (!sessionColumns.includes('integrity_tag')) {
         db.exec("DELETE FROM sessions; ALTER TABLE sessions ADD COLUMN integrity_tag BLOB NOT NULL DEFAULT X''");
+      }
+      if (!sessionColumns.includes('idle_until')) {
+        db.exec('DELETE FROM sessions; ALTER TABLE sessions ADD COLUMN idle_until INTEGER NOT NULL DEFAULT 0');
       }
       const insert = db.prepare('INSERT OR IGNORE INTO workshops VALUES (?, ?, ?, ?, ?, ?)');
       workshops.forEach((row, index) => insert.run(...row, index));
@@ -201,16 +208,29 @@ export function insertPublicBooking(db, key, booking, now = Date.now()) {
   });
 }
 
-export function saveSession(db, key, session) {
+export function saveSession(db, key, session, now = Date.now()) {
   const { hash, username, ip, expiresAt } = session;
-  db.prepare('INSERT INTO sessions (token_hash, username, ip, expires_at, integrity_tag) VALUES (?, ?, ?, ?, ?)')
-    .run(hash, username, ip, expiresAt, sessionTag(key, session));
+  const idleUntil = Math.min(now + idleTimeout, expiresAt);
+  db.prepare('INSERT INTO sessions (token_hash, username, ip, expires_at, integrity_tag, idle_until) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(hash, username, ip, expiresAt, sessionTag(key, { ...session, idleUntil }), idleUntil);
 }
 
-export function activeSession(db, key, hash, ip, now = Date.now()) {
-  const row = db.prepare(`SELECT token_hash AS hash, username, ip, expires_at AS expiresAt, integrity_tag AS tag
-    FROM sessions WHERE token_hash = ? AND ip = ? AND expires_at > ?`).get(hash, ip, now);
-  return row && validSessionTag(key, row) ? { username: row.username, hash } : null;
+export function activeSession(db, key, hash, ip, now = Date.now(), renew = false) {
+  const row = db.prepare(`SELECT token_hash AS hash, username, ip, expires_at AS expiresAt,
+      integrity_tag AS tag, idle_until AS idleUntil
+    FROM sessions WHERE token_hash = ? AND ip = ? AND expires_at > ? AND idle_until > ?`).get(hash, ip, now, now);
+  if (!row || !validSessionTag(key, row)) return null;
+  if (renew) {
+    const idleUntil = Math.min(now + idleTimeout, row.expiresAt);
+    if (idleUntil > row.idleUntil) {
+      const tag = sessionTag(key, { ...row, idleUntil });
+      const result = db.prepare(`UPDATE sessions SET idle_until = ?, integrity_tag = ?
+        WHERE token_hash = ? AND integrity_tag = ?`).run(idleUntil, tag, hash, row.tag);
+      if (!result.changes) return activeSession(db, key, hash, ip, now);
+      row.idleUntil = idleUntil;
+    }
+  }
+  return { username: row.username, hash, idleUntil: row.idleUntil };
 }
 
 export function listBookings(db, key, status, page) {
@@ -230,7 +250,7 @@ export function listBookings(db, key, status, page) {
 
 export function changeStatus(db, sessionKey, id, status, version, session, ip) {
   return transaction(db, () => {
-    const active = activeSession(db, sessionKey, session.hash, ip);
+    const active = activeSession(db, sessionKey, session.hash, ip, Date.now(), true);
     if (active?.username !== session.username) return { error: 401 };
     const current = db.prepare('SELECT status, version FROM bookings WHERE id = ?').get(id);
     if (!current) return { error: 404 };

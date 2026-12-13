@@ -4,7 +4,8 @@ async function request(path, { method = 'GET', body, csrf } = {}) {
   if (csrf) headers['X-CSRF-Token'] = csrf;
   let response;
   try {
-    response = await fetch(path, { method, headers, body: JSON.stringify(body), cache: 'no-store', credentials: 'same-origin' });
+    response = await fetch(path, { method, headers, body: JSON.stringify(body), cache: 'no-store',
+      credentials: 'same-origin', mode: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(15000) });
   } catch {
     throw new Error('Не удалось связаться с сервером. Попробуйте ещё раз.');
   }
@@ -54,8 +55,9 @@ bindForm('booking-form', 'booking-feedback', async (form, fields, feedback) => {
   feedback.focus();
 });
 
-bindForm('login-form', 'login-feedback', async (_form, fields) => {
+bindForm('login-form', 'login-feedback', async (form, fields) => {
   await request('/api/admin/login', { method: 'POST', body: fields });
+  form.reset();
   location.replace('/admin');
 });
 
@@ -84,13 +86,59 @@ function initDashboard(root) {
   const date = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
   let page = 1;
   let revision = 0;
+  let sessionTimer;
+  let closed = false;
+  const channel = 'BroadcastChannel' in window ? new BroadcastChannel('forma-admin') : null;
+
+  function clearPanel() {
+    revision++;
+    clearTimeout(sessionTimer);
+    list.replaceChildren();
+    feedback.hidden = true;
+    pagination.hidden = true;
+    for (const count of root.querySelectorAll('dd')) count.textContent = '—';
+  }
+
+  function endSession() {
+    if (closed) return;
+    closed = true;
+    clearPanel();
+    root.replaceChildren();
+    location.replace('/admin');
+  }
+
+  function scheduleCheck(remainingMs) {
+    clearTimeout(sessionTimer);
+    sessionTimer = setTimeout(remainingMs <= 60000 ? endSession : checkSession, Math.min(60000, remainingMs));
+  }
+
+  async function checkSession() {
+    if (closed || document.hidden) return;
+    const current = revision;
+    try {
+      const session = await request('/api/admin/session');
+      if (closed || current !== revision) return;
+      if (session.csrf !== csrf || !session.remainingMs) return endSession();
+      scheduleCheck(session.remainingMs);
+    } catch (error) {
+      if (closed || current !== revision) return;
+      clearPanel();
+      report(error);
+    }
+  }
+
+  channel?.addEventListener('message', event => {
+    if (event.data === 'logout') endSession();
+  });
+  window.addEventListener('pagehide', clearPanel);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearPanel();
+    else load().catch(report);
+  });
 
   function report(error) {
-    if (error.status === 401) {
-      list.replaceChildren();
-      location.replace('/admin');
-    }
-    else show(feedback, error.message, true);
+    if (error.status === 401 || error.status === 403) return endSession();
+    if (!closed && !document.hidden) show(feedback, error.message, true);
   }
 
   function bookingCard(record) {
@@ -126,7 +174,7 @@ function initDashboard(root) {
         await request(`/api/admin/bookings/${record.id}`, { method: 'PATCH', csrf,
           body: { status: select.value, version: record.version } });
         await load();
-        show(feedback, `Статус заявки ${record.id.toUpperCase()} обновлён.`);
+        if (!closed && !document.hidden) show(feedback, `Статус заявки ${record.id.toUpperCase()} обновлён.`);
       } catch (error) {
         if (error.status === 409) await load().catch(report);
         report(error);
@@ -140,11 +188,22 @@ function initDashboard(root) {
   }
 
   async function load() {
+    if (closed || document.hidden) return;
     const current = ++revision;
+    clearTimeout(sessionTimer);
     const query = new URLSearchParams({ page: String(page) });
     if (filter.value) query.set('status', filter.value);
-    const data = await request(`/api/admin/bookings?${query}`);
-    if (current !== revision) return;
+    let data;
+    try {
+      data = await request(`/api/admin/bookings?${query}`);
+    } catch (error) {
+      if (current !== revision) return;
+      clearPanel();
+      throw error;
+    }
+    if (current !== revision || document.hidden || closed) return;
+    if (!data.remainingMs) return endSession();
+    scheduleCheck(data.remainingMs);
     const pages = Math.max(1, Math.ceil(data.total / data.pageSize));
     if (page > pages) {
       page = pages;
@@ -177,8 +236,8 @@ function initDashboard(root) {
     logout.disabled = true;
     try {
       await request('/api/admin/logout', { method: 'POST', csrf });
-      list.replaceChildren();
-      location.replace('/admin');
+      channel?.postMessage('logout');
+      endSession();
     } catch (error) {
       report(error);
       logout.disabled = false;

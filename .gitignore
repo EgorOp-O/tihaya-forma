@@ -6,5 +6,12 @@ node_modules/
 *.db
 *.pem
 *.key
+*.pfx
+*.p12
+*.db-*
+*.bak
+*.secret
+secrets/
+backups/
 *.log
 coverage/
