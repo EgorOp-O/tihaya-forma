@@ -1,6 +1,6 @@
 import { getOtpKey, provisionAdmin, usernameFormat } from './auth.js';
 import { loadConfig } from './config.js';
-import { openDatabase, transaction } from './db.js';
+import { insertBooking, openDatabase, transaction } from './db.js';
 
 const [action, username] = process.argv.slice(2);
 let db;
@@ -8,19 +8,22 @@ try {
   const config = loadConfig();
   if (action === 'seed') {
     if (config.production) throw new Error('Демонстрационные заявки доступны в локальном режиме.');
-    db = openDatabase(config.dataDir);
+    const storage = openDatabase(config.dataDir, getOtpKey(config));
+    db = storage.db;
     const rows = [
       ['de00000000000001', 'wheel', 'Мария Тестова', 'maria@example.com', 2, 'Хотим прийти вдвоём в выходные.', 'new'],
       ['de00000000000002', 'handbuilding', 'Антон Примеров', 'anton@example.com', 1, '', 'confirmed'],
       ['de00000000000003', 'glazing', 'Ирина Демо', 'irina@example.com', 3, 'Интересует вечернее занятие.', 'declined'],
     ];
-    const insert = db.prepare('INSERT OR IGNORE INTO bookings (id, workshop, name, email, guests, comment, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-    transaction(db, () => rows.forEach((row, i) => insert.run(...row, Date.now() - i * 3600000)));
+    transaction(db, () => rows.forEach(([id, workshop, name, email, guests, comment, status], i) => {
+      insertBooking(db, storage.contactsKey, { id, workshop, name, email, guests, comment, status, createdAt: Date.now() - i * 3600000 });
+    }));
     console.log('Каталог и три демонстрационные заявки готовы.');
   } else if (['admin:create', 'admin:reset'].includes(action) && usernameFormat.test(username ?? '')) {
     if (!process.stdout.isTTY && config.production) throw new Error('Откройте доверенный интерактивный терминал.');
-    db = openDatabase(config.dataDir);
-    const credentials = await provisionAdmin(db, getOtpKey(config), username, action === 'admin:reset');
+    const key = getOtpKey(config);
+    ({ db } = openDatabase(config.dataDir, key));
+    const credentials = await provisionAdmin(db, key, username, action === 'admin:reset');
     console.log(`Логин: ${username}\nПароль: ${credentials.password}\nКлюч TOTP (Base32): ${credentials.otpSecret}`);
     console.log('В приложении-аутентификаторе добавьте ключ вручную: 6 цифр, SHA‑1, интервал 30 секунд.');
   } else {

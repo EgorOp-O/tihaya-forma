@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Secret, TOTP } from 'otpauth';
 import { canonicalIp, loadConfig } from '../src/config.js';
@@ -40,8 +41,9 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
   const origin = `http://127.0.0.1:${await availablePort()}`;
   const env = { ...process.env, APP_MODE: 'local', APP_ORIGIN: origin, APP_DATA_DIR: join(directory, 'storage'), ADMIN_IP: '' };
   const config = loadConfig(env);
-  const database = openDatabase(config.dataDir);
-  const credentials = await provisionAdmin(database, getOtpKey(config), 'test-admin', false);
+  const key = getOtpKey(config);
+  const { db: database } = openDatabase(config.dataDir, key);
+  const credentials = await provisionAdmin(database, key, 'test-admin', false);
   database.close();
 
   const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
@@ -66,6 +68,7 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal((await catalog.json()).workshops.length, 3);
     assert.equal((await request('/admin', { headers: { 'X-Forwarded-For': '127.0.0.1' } })).status, 404);
     assert.equal((await request('/api/admin/login', write('POST', {}, { Forwarded: 'for=127.0.0.1' }))).status, 404);
+    assert.equal((await request('/api/admin/session')).status, 401);
     assert.equal((await request('/api/admin/bookings')).status, 401);
     for (const path of ['/studio.sqlite', '/otp.key', '/.env', '/assets/studio.sqlite']) {
       assert.equal((await request(path)).status, 404, path);
@@ -75,12 +78,39 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     const wrongOrigin = await request('/api/bookings', write('POST', booking, { Origin: 'https://example.com' }));
     assert.equal(wrongOrigin.status, 403);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, consent: false }))).status, 422);
+    assert.equal((await request('/api/bookings', write('POST', { ...booking, name: 'Имя\u202e' }))).status, 422);
+    assert.equal((await request('/api/bookings', write('POST', { ...booking, comment: 'x'.repeat(4100) }))).status, 413);
+    assert.equal((await request('/api/bookings', write('POST', booking, { 'Content-Type': 'text/plain' }))).status, 415);
+    const invalidJson = await request('/api/bookings', { method: 'POST', headers: { Origin: origin,
+      'Content-Type': 'application/json' }, body: '{' });
+    assert.equal(invalidJson.status, 400);
+    const streamed = new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ ...booking, comment: 'x'.repeat(4100) })));
+      controller.close();
+    } });
+    assert.equal((await request('/api/bookings', { method: 'POST', duplex: 'half', body: streamed,
+      headers: { Origin: origin, 'Content-Type': 'application/json' } })).status, 413);
     const created = await request('/api/bookings', write('POST', booking));
     assert.equal(created.status, 201);
     const { id, status } = await created.json();
     assert.match(id, /^[a-f0-9]{16}$/);
     assert.equal(status, 'new');
     assert.equal((await request('/api/bookings')).status, 405);
+    assert.equal((await readFile(join(config.dataDir, 'studio.sqlite'))).includes(Buffer.from(booking.email)), false);
+
+    const lock = new DatabaseSync(join(config.dataDir, 'studio.sqlite'));
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      const busy = await request('/api/bookings', write('POST', booking));
+      assert.equal(busy.status, 503);
+      assert.equal(busy.headers.get('retry-after'), '1');
+    } finally {
+      lock.exec('ROLLBACK');
+      lock.close();
+    }
+    const tooMany = await request('/api/bookings', write('POST', booking));
+    assert.equal(tooMany.status, 429);
+    assert.match(tooMany.headers.get('retry-after'), /^[1-9][0-9]*$/);
 
     const otp = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) });
     const code = otp.generate();
@@ -92,6 +122,10 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.match(rawCookie, /HttpOnly; SameSite=Strict; Path=\//);
     assert.equal((await request('/api/admin/login', write('POST', login))).status, 401);
     const Cookie = rawCookie.split(';')[0];
+    const direct = (await readFile(join(config.dataDir, 'studio.sqlite')));
+    assert.equal(direct.includes(Buffer.from(Cookie.split('=')[1])), false);
+    assert.equal(direct.includes(Buffer.from(credentials.password)), false);
+    assert.equal(direct.includes(Buffer.from(credentials.otpSecret)), false);
     const session = await request('/api/admin/session', { headers: { Cookie } });
     const { csrf } = await session.json();
     assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
@@ -102,10 +136,14 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     const page = await adminBookings.json();
     assert.equal(page.counts.new, 1);
     assert.equal(page.bookings[0].email, booking.email);
+    assert.equal(page.bookings[0].name, booking.name);
+    assert.equal(page.bookings[0].comment, booking.comment);
+    assert.equal(Object.hasOwn(page.bookings[0], 'contactCiphertext'), false);
 
     const target = `/api/admin/bookings/${id}`;
     const update = { status: 'confirmed', version: page.bookings[0].version };
     assert.equal((await request(target, write('PATCH', update, { Cookie }))).status, 403);
+    assert.equal((await request(target, write('PATCH', update, { Cookie, 'X-CSRF-Token': 'a'.repeat(43) }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
     const changed = await request(target, write('PATCH', update, antiCsrf));
     assert.deepEqual(await changed.json(), { id, status: 'confirmed', version: 2 });
@@ -114,6 +152,7 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal((await confirmed.json()).bookings[0].id, id);
     assert.equal((await request('/api/admin/logout', write('POST', undefined, antiCsrf))).status, 204);
     assert.equal((await request('/api/admin/bookings', { headers: { Cookie } })).status, 401);
+    assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 401);
     assert.equal(diagnostics, '');
   } finally {
     if (server.exitCode === null && server.signalCode === null) {

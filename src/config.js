@@ -1,9 +1,26 @@
+import { realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { homedir, platform } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const project = fileURLToPath(new URL('../', import.meta.url));
+const project = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
+
+function resolveStoragePath(path) {
+  try { return realpathSync(path); }
+  catch (error) {
+    const parent = dirname(path);
+    if (error.code !== 'ENOENT' || parent === path) throw error;
+    return join(resolveStoragePath(parent), basename(path));
+  }
+}
+
+export function assertPrivateLocation(path) {
+  const fromProject = relative(project, resolveStoragePath(path));
+  if (!fromProject || (!isAbsolute(fromProject) && fromProject !== '..' && !fromProject.startsWith(`..${sep}`))) {
+    throw new Error('Каталог данных должен находиться вне репозитория.');
+  }
+}
 
 export function canonicalIp(value) {
   if (typeof value !== 'string' || value.includes('%')) return null;
@@ -46,10 +63,7 @@ export function loadConfig(env = process.env) {
     throw new Error('APP_DATA_DIR должен быть абсолютным путём.');
   }
   const dataDir = resolve(env.APP_DATA_DIR || join(root, 'TihayaForma', mode));
-  const fromProject = relative(project, dataDir);
-  if (!fromProject || (!isAbsolute(fromProject) && fromProject !== '..' && !fromProject.startsWith(`..${sep}`))) {
-    throw new Error('Каталог данных должен находиться вне репозитория.');
-  }
+  assertPrivateLocation(dataDir);
   if (production && (!env.TLS_CERT_FILE || !env.TLS_KEY_FILE || !/^[a-f0-9]{64}$/i.test(env.OTP_ENCRYPTION_KEY ?? ''))) {
     throw new Error('Для production нужны TLS_CERT_FILE, TLS_KEY_FILE и OTP_ENCRYPTION_KEY (64 hex-символа).');
   }

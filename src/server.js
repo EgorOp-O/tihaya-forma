@@ -4,15 +4,14 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig } from './config.js';
-import { changeStatus, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
-import { cookie, csrfMatches, currentSession, getOtpKey, login, usernameFormat } from './auth.js';
+import { changeStatus, insertBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
+import { cookie, csrfMatches, currentSession, getOtpKey, login, reserveLoginAttempt, usernameFormat } from './auth.js';
 import * as views from './views.js';
 
 const config = loadConfig();
-const db = openDatabase(config.dataDir);
 const otpKey = getOtpKey(config);
+const { db, contactsKey } = openDatabase(config.dataDir, otpKey, { server: true });
 const limit = 4096;
-const loginWindow = 10 * 60 * 1000;
 const bookingWindow = 10 * 60 * 1000;
 const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
 const assets = new Map([
@@ -24,7 +23,6 @@ const assets = new Map([
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const proxyHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
 const bookingId = /^[a-f0-9]{16}$/;
-const loginRequests = new Map();
 const bookingRequests = new Map();
 const bookingVolume = new Map();
 let verifyingPassword = false;
@@ -56,7 +54,9 @@ function requireMethod(req, res, method) {
 }
 
 function requireOrigin(req) {
-  if (req.headers.origin !== config.origin.origin) throw new RequestError(403, 'Источник запроса запрещён.');
+  if (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== config.origin.origin) {
+    throw new RequestError(403, 'Источник запроса запрещён.');
+  }
 }
 
 function requireCsrf(req, session) {
@@ -66,7 +66,8 @@ function requireCsrf(req, session) {
 
 function readJson(req, res) {
   const type = req.headers['content-type'] ?? '';
-  if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(type) || req.headers['content-encoding']) {
+  if (req.headersDistinct['content-type']?.length !== 1 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(type)
+    || req.headersDistinct['content-encoding']) {
     throw new RequestError(415, 'Отправьте JSON в UTF-8.');
   }
   if (Number(req.headers['content-length']) > limit) throw new RequestError(413, 'Слишком большой запрос.');
@@ -77,6 +78,7 @@ function readJson(req, res) {
       if (size > limit) return;
       size += chunk.length;
       if (size > limit) {
+        req.pause();
         res.setHeader('Connection', 'close');
         reject(new RequestError(413, 'Слишком большой запрос.'));
       } else {
@@ -122,15 +124,22 @@ function inputError(message = 'Проверьте поля формы.') {
   return new RequestError(422, message);
 }
 
+function audit(event) {
+  console.info(JSON.stringify({ event, at: new Date().toISOString() }));
+}
+
 function bookingFields(body) {
   const { workshop, name, email, guests, comment = '', consent } = body;
   if (Object.keys(body).some(key => !['workshop', 'name', 'email', 'guests', 'comment', 'consent'].includes(key))) throw inputError();
   if (typeof workshop !== 'string' || !/^[a-z-]{1,40}$/.test(workshop)
     || !db.prepare('SELECT 1 FROM workshops WHERE slug = ?').get(workshop)) throw inputError('Выберите мастер-класс.');
-  if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80 || /[\p{Cc}]/u.test(name)) throw inputError('Укажите имя от 2 до 80 символов.');
-  if (typeof email !== 'string' || email.length > 254 || !/^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/.test(email) || /\p{Cc}/u.test(email)) throw inputError('Укажите действительный адрес электронной почты.');
+  if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80 || /[\p{Cc}\p{Bidi_Control}]/u.test(name)) throw inputError('Укажите имя от 2 до 80 символов.');
+  if (typeof email !== 'string' || email.length > 254 || !/^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/.test(email)
+    || /[\p{Cc}\p{Bidi_Control}]/u.test(email)) throw inputError('Укажите действительный адрес электронной почты.');
   if (!Number.isInteger(guests) || guests < 1 || guests > 4) throw inputError('Укажите от одного до четырёх участников.');
-  if (typeof comment !== 'string' || comment.length > 500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(comment)) throw inputError('Пожелания должны содержать не более 500 символов.');
+  if (typeof comment !== 'string' || comment.length > 500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Bidi_Control}]/u.test(comment)) {
+    throw inputError('Проверьте пожелания. Допустимо до 500 символов обычного текста.');
+  }
   if (consent !== true) throw inputError('Подтвердите согласие на обработку данных.');
   return { workshop, name: name.trim(), email, guests, comment: comment.trim() };
 }
@@ -147,8 +156,7 @@ async function publicApi(req, res, path, ip) {
     const fields = bookingFields(await readJson(req, res));
     rateLimit(bookingVolume, 'all', 160, bookingWindow, res);
     const id = randomBytes(8).toString('hex');
-    db.prepare('INSERT INTO bookings (id, workshop, name, email, guests, comment, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(id, fields.workshop, fields.name, fields.email, fields.guests, fields.comment, Date.now());
+    if (!insertBooking(db, contactsKey, { id, ...fields })) throw new Error('Booking identifier already exists');
     return json(res, 201, { id, status: 'new' });
   }
   throw new RequestError(404, 'Ресурс не найден.');
@@ -158,7 +166,6 @@ async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/login') {
     requireMethod(req, res, 'POST');
     requireOrigin(req);
-    rateLimit(loginRequests, ip, 6, loginWindow, res);
     const { username, password, code } = await readJson(req, res);
     if (typeof username !== 'string' || !usernameFormat.test(username) || typeof password !== 'string'
       || password.length < 1 || password.length > 128 || typeof code !== 'string' || !/^[0-9]{6}$/.test(code)) throw inputError();
@@ -166,11 +173,19 @@ async function adminApi(req, res, path, query, ip) {
       res.setHeader('Retry-After', '2');
       throw new RequestError(429, 'Проверка уже выполняется. Попробуйте ещё раз.');
     }
+    const retryAfter = reserveLoginAttempt(db);
+    if (retryAfter) {
+      res.setHeader('Retry-After', String(retryAfter));
+      throw new RequestError(429, 'Слишком много попыток входа. Попробуйте позже.');
+    }
     verifyingPassword = true;
     try {
       const token = await login(db, otpKey, ip, { username, password, code });
-      if (!token) throw new RequestError(401, 'Неверный логин, пароль или код.');
-      loginRequests.delete(ip);
+      if (!token) {
+        audit('admin_login_failed');
+        throw new RequestError(401, 'Неверный логин, пароль или код.');
+      }
+      audit('admin_login_succeeded');
       res.setHeader('Set-Cookie', cookie(config, token));
       return res.writeHead(204).end();
     } finally {
@@ -187,6 +202,7 @@ async function adminApi(req, res, path, query, ip) {
     requireMethod(req, res, 'POST');
     requireCsrf(req, session);
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.hash);
+    audit('admin_logout');
     res.setHeader('Set-Cookie', cookie(config, ''));
     return res.writeHead(204).end();
   }
@@ -195,16 +211,16 @@ async function adminApi(req, res, path, query, ip) {
     const status = query.get('status') ?? '';
     const page = query.get('page') ?? '1';
     if ((status && !statuses.includes(status)) || !/^[1-9][0-9]{0,5}$/.test(page)) throw inputError('Проверьте фильтр и номер страницы.');
-    return json(res, 200, listBookings(db, status, Number(page)));
+    return json(res, 200, listBookings(db, contactsKey, status, Number(page)));
   }
   const parts = path.split('/');
   if (parts.length === 5 && parts[3] === 'bookings' && bookingId.test(parts[4])) {
     requireMethod(req, res, 'PATCH');
     requireCsrf(req, session);
     const { status, version } = await readJson(req, res);
-    if (!currentSession(db, config, req, ip)) throw new RequestError(401, 'Войдите в панель администратора.');
     if (!statuses.includes(status) || !Number.isSafeInteger(version) || version < 1) throw inputError('Проверьте статус и версию заявки.');
-    const result = changeStatus(db, parts[4], status, version, session.username);
+    const result = changeStatus(db, parts[4], status, version, session, ip);
+    if (result.error === 401) throw new RequestError(401, 'Войдите в панель администратора.');
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
     return json(res, 200, result);
@@ -225,16 +241,17 @@ async function handle(req, res) {
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cache-Control', 'no-store');
   if (config.production) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
   const target = req.url ?? '';
   const index = target.indexOf('?');
   const path = index < 0 ? target : target.slice(0, index);
-  const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
   const api = path.startsWith('/api/');
   try {
-    if (req.headers.host !== config.origin.host) throw new RequestError(421, 'Адрес сервера не совпадает.');
+    if (req.headersDistinct.host?.length !== 1 || req.headers.host !== config.origin.host) throw new RequestError(421, 'Адрес сервера не совпадает.');
     if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(path) || path.startsWith('//')) throw new RequestError(404, 'Ресурс не найден.');
+    const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
     const ip = canonicalIp(req.socket.remoteAddress);
     if (!ip) throw new RequestError(403, 'Доступ запрещён.');
     const adminPath = path === '/admin' || path === '/api/admin' || path.startsWith('/api/admin/');
@@ -258,9 +275,11 @@ async function handle(req, res) {
     return html(res, 404, views.notFound());
   } catch (error) {
     if (res.destroyed || res.headersSent) return;
-    const status = error instanceof RequestError ? error.status : 500;
+    const busy = error.code === 'ERR_SQLITE_ERROR' && [5, 6].includes(error.errcode & 0xff);
+    const status = error instanceof RequestError ? error.status : busy ? 503 : 500;
     if (status === 500) console.error(`Ошибка обработки запроса: ${error.code ?? error.name}`);
-    const message = status === 500 ? 'Внутренняя ошибка сервера.' : error.message;
+    if (busy) res.setHeader('Retry-After', '1');
+    const message = error instanceof RequestError ? error.message : busy ? 'Хранилище занято. Попробуйте ещё раз.' : 'Внутренняя ошибка сервера.';
     if (!req.complete) res.setHeader('Connection', 'close');
     if (api) return json(res, status, { error: message });
     if (status === 404) return html(res, status, views.notFound());
@@ -270,9 +289,11 @@ async function handle(req, res) {
 
 const options = { maxHeaderSize: 8192, headersTimeout: 8000, requestTimeout: 12000,
   connectionsCheckingInterval: 1000, keepAliveTimeout: 3000 };
-const server = config.production ? https.createServer({ ...options, minVersion: 'TLSv1.2',
+const server = config.production ? https.createServer({ ...options, minVersion: 'TLSv1.2', handshakeTimeout: 8000,
   cert: readFileSync(config.tlsCert), key: readFileSync(config.tlsKey) }, handle) : http.createServer(options, handle);
 server.maxRequestsPerSocket = 100;
+server.maxConnections = 256;
+server.setTimeout(15000, socket => socket.destroy());
 server.on('checkContinue', (_req, res) => res.writeHead(417, { Connection: 'close' }).end());
 server.listen(config.port, config.bind, () => console.log(`Тихая форма: ${config.origin.origin}`));
 for (const signal of ['SIGINT', 'SIGTERM']) {

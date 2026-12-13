@@ -60,7 +60,10 @@ bindForm('login-form', 'login-feedback', async (_form, fields) => {
 });
 
 const dashboard = document.getElementById('dashboard');
-if (dashboard) initDashboard(dashboard);
+if (dashboard) {
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+  initDashboard(dashboard);
+}
 
 function element(tag, value) {
   const node = document.createElement(tag);
@@ -83,7 +86,10 @@ function initDashboard(root) {
   let revision = 0;
 
   function report(error) {
-    if (error.status === 401) location.replace('/admin');
+    if (error.status === 401) {
+      list.replaceChildren();
+      location.replace('/admin');
+    }
     else show(feedback, error.message, true);
   }
 
@@ -171,6 +177,7 @@ function initDashboard(root) {
     logout.disabled = true;
     try {
       await request('/api/admin/logout', { method: 'POST', csrf });
+      list.replaceChildren();
       location.replace('/admin');
     } catch (error) {
       report(error);

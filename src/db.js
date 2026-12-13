@@ -2,6 +2,8 @@ import { lstatSync, mkdirSync, openSync, closeSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { assertPrivateLocation } from './config.js';
+import { bookingKey, seal, unseal } from './secrets.js';
 
 const workshops = [
   ['wheel', 'Гончарный круг', 'Почувствуйте ритм круга и сделайте свою первую чашу или пиалу.', 120, 75],
@@ -46,6 +48,7 @@ function checkWindowsAcl(path, isDirectory, created = false) {
 }
 
 export function privateDir(path) {
+  assertPrivateLocation(path);
   if (process.platform !== 'win32') process.umask(0o077);
   const created = Boolean(mkdirSync(path, { recursive: true, mode: 0o700 }));
   const info = lstatSync(path);
@@ -63,48 +66,102 @@ export function privateFile(path) {
   checkWindowsAcl(path, false);
 }
 
-export function openDatabase(dataDir) {
+export function openDatabase(dataDir, masterKey, { server = false } = {}) {
+  const contactsKey = bookingKey(masterKey);
   privateDir(dataDir);
   const path = join(dataDir, 'studio.sqlite');
   try { closeSync(openSync(path, 'wx', 0o600)); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   privateFile(path);
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    try { privateFile(path + suffix); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   const db = new DatabaseSync(path, { timeout: 5000, defensive: true, allowExtension: false });
-  db.exec(`
-    PRAGMA trusted_schema = OFF;
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE IF NOT EXISTS workshops (
-      slug TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
-      duration INTEGER NOT NULL, price INTEGER NOT NULL, position INTEGER NOT NULL
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS bookings (
-      id TEXT PRIMARY KEY, workshop TEXT NOT NULL REFERENCES workshops(slug),
-      name TEXT NOT NULL, email TEXT NOT NULL, guests INTEGER NOT NULL CHECK(guests BETWEEN 1 AND 4),
-      comment TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','confirmed','declined')),
-      version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS bookings_created ON bookings(created_at DESC, id DESC);
-    CREATE INDEX IF NOT EXISTS bookings_status ON bookings(status, created_at DESC, id DESC);
-    CREATE TABLE IF NOT EXISTS admins (
-      username TEXT PRIMARY KEY, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
-      otp_ciphertext TEXT NOT NULL, last_step INTEGER NOT NULL DEFAULT -1
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS sessions (
-      token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES admins(username),
-      ip TEXT NOT NULL, expires_at INTEGER NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS sessions_user ON sessions(username);
-    CREATE TABLE IF NOT EXISTS booking_history (
-      id INTEGER PRIMARY KEY, booking_id TEXT NOT NULL REFERENCES bookings(id),
-      username TEXT NOT NULL REFERENCES admins(username), from_status TEXT NOT NULL,
-      to_status TEXT NOT NULL, changed_at INTEGER NOT NULL
-    ) STRICT;
-  `);
-  transaction(db, () => {
-    const insert = db.prepare('INSERT OR IGNORE INTO workshops VALUES (?, ?, ?, ?, ?, ?)');
-    workshops.forEach((row, index) => insert.run(...row, index));
-  });
-  return db;
+  try {
+    db.exec(`
+      PRAGMA trusted_schema = OFF;
+      PRAGMA foreign_keys = ON;
+      PRAGMA secure_delete = ON;
+    `);
+    transaction(db, () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS workshops (
+          slug TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
+          duration INTEGER NOT NULL, price INTEGER NOT NULL, position INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS bookings (
+          id TEXT PRIMARY KEY, workshop TEXT NOT NULL REFERENCES workshops(slug),
+          guests INTEGER NOT NULL CHECK(guests BETWEEN 1 AND 4), contact_ciphertext TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','confirmed','declined')),
+          version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS bookings_created ON bookings(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS bookings_status ON bookings(status, created_at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS admins (
+          username TEXT PRIMARY KEY, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
+          otp_ciphertext TEXT NOT NULL, last_step INTEGER NOT NULL DEFAULT -1
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS sessions (
+          token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES admins(username),
+          ip TEXT NOT NULL, expires_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS sessions_user ON sessions(username);
+        CREATE TABLE IF NOT EXISTS login_attempts (
+          id INTEGER PRIMARY KEY CHECK(id = 1), window_end INTEGER NOT NULL, attempts INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS key_verifier (
+          id INTEGER PRIMARY KEY CHECK(id = 1), ciphertext TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS booking_history (
+          id INTEGER PRIMARY KEY, booking_id TEXT NOT NULL REFERENCES bookings(id),
+          username TEXT NOT NULL REFERENCES admins(username), from_status TEXT NOT NULL,
+          to_status TEXT NOT NULL, changed_at INTEGER NOT NULL
+        ) STRICT;
+      `);
+      verifyStorageKey(db, masterKey, contactsKey);
+      migrateContacts(db, contactsKey);
+      const insert = db.prepare('INSERT OR IGNORE INTO workshops VALUES (?, ?, ?, ?, ?, ?)');
+      workshops.forEach((row, index) => insert.run(...row, index));
+    });
+    if (server) db.exec('PRAGMA busy_timeout = 150');
+    return { db, contactsKey };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+const verifierContext = 'tihaya-forma:storage-verifier:v1';
+
+function verifyStorageKey(db, masterKey, contactsKey) {
+  const verifier = db.prepare('SELECT ciphertext FROM key_verifier WHERE id = 1').get();
+  const legacyAdmin = verifier ? null : db.prepare('SELECT username, otp_ciphertext FROM admins LIMIT 1').get();
+  try {
+    if (verifier && unseal(verifier.ciphertext, verifierContext, contactsKey) !== 'ready') throw new Error('Bad verifier');
+    if (legacyAdmin) unseal(legacyAdmin.otp_ciphertext, legacyAdmin.username, masterKey);
+  } catch {
+    throw new Error('Ключ шифрования не соответствует базе. Восстановите исходный ключ из отдельного хранилища.');
+  }
+  if (!verifier) db.prepare('INSERT INTO key_verifier VALUES (1, ?)').run(seal('ready', verifierContext, contactsKey));
+}
+
+const contactContext = id => `booking:${id}`;
+
+function migrateContacts(db, key) {
+  const legacy = db.prepare('PRAGMA table_info(bookings)').all().some(column => column.name === 'email');
+  if (!legacy) return;
+  db.exec("ALTER TABLE bookings ADD COLUMN contact_ciphertext TEXT NOT NULL DEFAULT ''");
+  const batch = db.prepare('SELECT id, name, email, comment FROM bookings WHERE id > ? ORDER BY id LIMIT 200');
+  const update = db.prepare('UPDATE bookings SET contact_ciphertext = ? WHERE id = ?');
+  let from = '';
+  for (let rows = batch.all(from); rows.length; rows = batch.all(from)) {
+    for (const { id, ...contacts } of rows) {
+      update.run(seal(JSON.stringify(contacts), contactContext(id), key), id);
+      from = id;
+    }
+  }
+  db.exec('ALTER TABLE bookings DROP COLUMN name; ALTER TABLE bookings DROP COLUMN email; ALTER TABLE bookings DROP COLUMN comment;');
 }
 
 export function transaction(db, operation) {
@@ -123,29 +180,39 @@ export function listWorkshops(db) {
   return db.prepare('SELECT slug, title, description, duration, price FROM workshops ORDER BY position').all();
 }
 
-export function listBookings(db, status, page) {
+export function insertBooking(db, key, { id, workshop, name, email, guests, comment, status = 'new', createdAt = Date.now() }) {
+  const contactCiphertext = seal(JSON.stringify({ name, email, comment }), contactContext(id), key);
+  return db.prepare(`INSERT INTO bookings (id, workshop, guests, contact_ciphertext, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`).run(id, workshop, guests, contactCiphertext, status, createdAt).changes;
+}
+
+export function listBookings(db, key, status, page) {
   const counts = { new: 0, confirmed: 0, declined: 0 };
   for (const row of db.prepare('SELECT status, count(*) AS total FROM bookings GROUP BY status').all()) {
     counts[row.status] = row.total;
   }
   const total = status ? counts[status] : Object.values(counts).reduce((sum, count) => sum + count, 0);
   const where = status ? 'WHERE b.status = ?' : '';
-  const bookings = db.prepare(`SELECT b.id, w.title AS workshop, b.name, b.email, b.guests, b.comment,
+  const bookings = db.prepare(`SELECT b.id, w.title AS workshop, b.guests, b.contact_ciphertext AS contactCiphertext,
       b.status, b.version, b.created_at AS createdAt FROM bookings b JOIN workshops w ON b.workshop = w.slug
       ${where} ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?`)
-    .all(...(status ? [status] : []), pageSize, (page - 1) * pageSize);
+    .all(...(status ? [status] : []), pageSize, (page - 1) * pageSize)
+    .map(({ contactCiphertext, ...fields }) => ({ ...fields, ...JSON.parse(unseal(contactCiphertext, contactContext(fields.id), key)) }));
   return { bookings, counts, total, page, pageSize };
 }
 
-export function changeStatus(db, id, status, version, username) {
+export function changeStatus(db, id, status, version, session, ip) {
   return transaction(db, () => {
+    const active = db.prepare('SELECT 1 FROM sessions WHERE token_hash = ? AND username = ? AND ip = ? AND expires_at > ?')
+      .get(session.hash, session.username, ip, Date.now());
+    if (!active) return { error: 401 };
     const current = db.prepare('SELECT status, version FROM bookings WHERE id = ?').get(id);
     if (!current) return { error: 404 };
     if (current.version !== version) return { error: 409 };
     if (current.status === status) return { id, status, version };
     db.prepare('UPDATE bookings SET status = ?, version = version + 1 WHERE id = ?').run(status, id);
     db.prepare('INSERT INTO booking_history (booking_id, username, from_status, to_status, changed_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, username, current.status, status, Date.now());
+      .run(id, session.username, current.status, status, Date.now());
     return { id, status, version: version + 1 };
   });
 }

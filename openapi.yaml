@@ -22,6 +22,7 @@ paths:
                 required: [workshops]
                 properties:
                   workshops: {type: array, items: {$ref: '#/components/schemas/Workshop'}}
+        '503': {$ref: '#/components/responses/Busy'}
   /api/bookings:
     post:
       operationId: createBooking
@@ -60,6 +61,7 @@ paths:
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
         '429': {$ref: '#/components/responses/RateLimit'}
+        '503': {$ref: '#/components/responses/Busy'}
   /api/admin/login:
     post:
       operationId: adminLogin
@@ -92,6 +94,7 @@ paths:
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
         '429': {$ref: '#/components/responses/RateLimit'}
+        '503': {$ref: '#/components/responses/Busy'}
   /api/admin/session:
     get:
       operationId: getAdminSession
@@ -110,6 +113,7 @@ paths:
                   csrf: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Busy'}
   /api/admin/logout:
     post:
       operationId: adminLogout
@@ -128,6 +132,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/Busy'}
   /api/admin/bookings:
     get:
       operationId: listBookings
@@ -163,6 +168,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
         '422': {$ref: '#/components/responses/Validation'}
+        '503': {$ref: '#/components/responses/Busy'}
   /api/admin/bookings/{id}:
     patch:
       operationId: updateBookingStatus
@@ -209,6 +215,7 @@ paths:
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
+        '503': {$ref: '#/components/responses/Busy'}
 components:
   securitySchemes:
     localSession: {type: apiKey, in: cookie, name: forma_session}
@@ -279,6 +286,12 @@ components:
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     RateLimit:
       description: Превышен лимит запросов или уже выполняется проверка пароля
+      headers:
+        Retry-After:
+          schema: {type: integer, minimum: 1}
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Busy:
+      description: Хранилище временно занято
       headers:
         Retry-After:
           schema: {type: integer, minimum: 1}

@@ -1,42 +1,30 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Secret, TOTP } from 'otpauth';
-import { privateFile, transaction } from './db.js';
+import { privateDir, privateFile, transaction } from './db.js';
+import { seal, unseal } from './secrets.js';
 
 const scryptAsync = promisify(scrypt);
 const sessionSeconds = 30 * 60;
 const passwordOptions = { N: 2 ** 17, r: 8, p: 1, maxmem: 160 * 1024 * 1024 };
 const dummySalt = randomBytes(16).toString('hex');
 const dummyHash = randomBytes(32);
+const loginWindow = 10 * 60 * 1000;
+const maxAttempts = 6;
 export const usernameFormat = /^[a-z0-9][a-z0-9_-]{2,31}$/;
 
 export function getOtpKey(config) {
   if (config.otpKey) return config.otpKey;
+  privateDir(config.dataDir);
   const path = join(config.dataDir, 'otp.key');
   try { writeFileSync(path, randomBytes(32), { flag: 'wx', mode: 0o600 }); }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   privateFile(path);
   const key = readFileSync(path);
-  if (key.length !== 32) throw new Error('Повреждён локальный ключ двухфакторной аутентификации.');
+  if (key.length !== 32) throw new Error('Повреждён локальный ключ шифрования.');
   return key;
-}
-
-function seal(value, username, key) {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(Buffer.from(username));
-  const body = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url');
-}
-
-function unseal(value, username, key) {
-  const payload = Buffer.from(value, 'base64url');
-  const decipher = createDecipheriv('aes-256-gcm', key, payload.subarray(0, 12));
-  decipher.setAAD(Buffer.from(username));
-  decipher.setAuthTag(payload.subarray(12, 28));
-  return Buffer.concat([decipher.update(payload.subarray(28)), decipher.final()]).toString('utf8');
 }
 
 function derivePassword(password, salt) {
@@ -59,12 +47,27 @@ export async function provisionAdmin(db, key, username, reset) {
         .run(salt, hash, ciphertext, username);
       if (!changes) throw new Error('Администратор не найден.');
       db.prepare('DELETE FROM sessions WHERE username = ?').run(username);
+      db.exec('DELETE FROM login_attempts');
     }
   });
   return { password, otpSecret: otp.secret.base32 };
 }
 
 const hashToken = token => createHash('sha256').update(token).digest('hex');
+
+export function reserveLoginAttempt(db, now = Date.now()) {
+  return transaction(db, () => {
+    const state = db.prepare('SELECT window_end, attempts FROM login_attempts WHERE id = 1').get();
+    if (!state || state.window_end <= now) {
+      db.prepare(`INSERT INTO login_attempts VALUES (1, ?, 1)
+        ON CONFLICT(id) DO UPDATE SET window_end = excluded.window_end, attempts = 1`).run(now + loginWindow);
+      return 0;
+    }
+    if (state.attempts >= maxAttempts) return Math.ceil((state.window_end - now) / 1000);
+    db.exec('UPDATE login_attempts SET attempts = attempts + 1 WHERE id = 1');
+    return 0;
+  });
+}
 
 export async function login(db, key, ip, { username, password, code }) {
   const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(username);
@@ -82,6 +85,7 @@ export async function login(db, key, ip, { username, password, code }) {
     const token = randomBytes(32).toString('base64url');
     db.prepare('DELETE FROM sessions WHERE expires_at <= ? OR username = ?').run(timestamp, username);
     db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)').run(hashToken(token), username, ip, timestamp + sessionSeconds * 1000);
+    db.exec('DELETE FROM login_attempts');
     return token;
   });
 }
