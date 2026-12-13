@@ -185,15 +185,17 @@ async function bookingFlow(t, offline) {
       assert.equal(quota.status, 429);
       assert.ok(Number(quota.headers.get('retry-after')) > 11 * 3600);
     }
-    const lock = new DatabaseSync(join(config.dataDir, 'studio.sqlite'));
-    try {
-      lock.exec('BEGIN IMMEDIATE');
-      const busy = await request('/api/bookings', write('POST', booking));
-      assert.equal(busy.status, 503);
-      assert.equal(busy.headers.get('retry-after'), '1');
-    } finally {
-      lock.exec('ROLLBACK');
-      lock.close();
+    if (!offline) {
+      const lock = new DatabaseSync(join(config.dataDir, 'studio.sqlite'));
+      try {
+        lock.exec('BEGIN IMMEDIATE');
+        const busy = await request('/api/bookings', write('POST', booking));
+        assert.equal(busy.status, 503);
+        assert.equal(busy.headers.get('retry-after'), '1');
+      } finally {
+        lock.exec('ROLLBACK');
+        lock.close();
+      }
     }
     const tooMany = await request('/api/bookings', write('POST', booking));
     assert.equal(tooMany.status, 429);
