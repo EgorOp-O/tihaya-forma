@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Secret, TOTP } from 'otpauth';
 import { canonicalIp, loadConfig } from '../src/config.js';
-import { getOtpKey, provisionAdmin } from '../src/auth.js';
+import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase } from '../src/db.js';
 
 async function availablePort() {
@@ -66,6 +68,15 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     }
     const catalog = await request('/api/workshops');
     assert.equal((await catalog.json()).workshops.length, 3);
+    const getWithBody = await new Promise((resolve, reject) => {
+      const req = http.request(`${origin}/api/workshops`, { headers: { 'Content-Length': '2' } }, response => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      req.once('error', reject);
+      req.end('{}');
+    });
+    assert.equal(getWithBody, 400);
     assert.equal((await request('/admin', { headers: { 'X-Forwarded-For': '127.0.0.1' } })).status, 404);
     assert.equal((await request('/api/admin/login', write('POST', {}, { Forwarded: 'for=127.0.0.1' }))).status, 404);
     assert.equal((await request('/api/admin/session')).status, 401);
@@ -77,6 +88,13 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     const booking = { workshop: 'wheel', name: 'Посетитель', email: 'visitor@example.com', guests: 2, comment: 'Суббота', consent: true };
     const wrongOrigin = await request('/api/bookings', write('POST', booking, { Origin: 'https://example.com' }));
     assert.equal(wrongOrigin.status, 403);
+    const crossSite = await request('/api/bookings', write('POST', booking, { 'Sec-Fetch-Site': 'cross-site' }));
+    assert.equal(crossSite.status, 403);
+    const preflight = await request('/api/bookings', { method: 'OPTIONS', headers: {
+      Origin: 'https://example.com', 'Access-Control-Request-Method': 'POST',
+    } });
+    assert.equal(preflight.status, 405);
+    assert.equal(preflight.headers.has('access-control-allow-origin'), false);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, consent: false }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, name: 'Имя\u202e' }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, comment: 'x'.repeat(4100) }))).status, 413);
@@ -115,6 +133,7 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     const otp = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) });
     const code = otp.generate();
     const login = { username: 'test-admin', password: credentials.password, code };
+    assert.equal((await request('/api/admin/login', write('POST', { ...login, remember: true }))).status, 422);
     assert.equal((await request('/api/admin/login', write('POST', { ...login, password: 'wrong-password' }))).status, 401);
     const loggedIn = await request('/api/admin/login', write('POST', login));
     assert.equal(loggedIn.status, 204);
@@ -145,15 +164,68 @@ test('visitor booking to authenticated admin status change', { timeout: 30000 },
     assert.equal((await request(target, write('PATCH', update, { Cookie }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { Cookie, 'X-CSRF-Token': 'a'.repeat(43) }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
+    assert.equal((await request(target, write('PATCH', { ...update, guests: 4 }, antiCsrf))).status, 422);
     const changed = await request(target, write('PATCH', update, antiCsrf));
     assert.deepEqual(await changed.json(), { id, status: 'confirmed', version: 2 });
     assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 409);
     const confirmed = await request('/api/admin/bookings?status=confirmed', { headers: { Cookie } });
     assert.equal((await confirmed.json()).bookings[0].id, id);
+    assert.equal((await request('/api/admin/logout', write('POST', {}, antiCsrf))).status, 400);
     assert.equal((await request('/api/admin/logout', write('POST', undefined, antiCsrf))).status, 204);
     assert.equal((await request('/api/admin/bookings', { headers: { Cookie } })).status, 401);
     assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 401);
     assert.equal(diagnostics, '');
+  } finally {
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill();
+      await once(server, 'exit');
+    }
+  }
+});
+
+function locateOpenSsl() {
+  if (spawnSync('openssl', ['version'], { windowsHide: true }).status === 0) return 'openssl';
+  if (process.platform !== 'win32') return null;
+  const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true });
+  if (git.status !== 0) return null;
+  const exe = resolve(git.stdout.trim(), '..', '..', '..', 'usr', 'bin', 'openssl.exe');
+  return spawnSync(exe, ['version'], { windowsHide: true }).status === 0 ? exe : null;
+}
+
+test('production HTTPS exposes public pages and closes admin routes to other IPs', { timeout: 30000 }, async t => {
+  const openssl = locateOpenSsl();
+  if (!openssl) return t.skip('OpenSSL is needed to generate a disposable test certificate');
+  const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-tls-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
+  const cert = join(directory, 'cert.pem');
+  const key = join(directory, 'tls.key');
+  const generated = spawnSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert],
+  { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+  assert.equal(generated.status, 0, 'Failed to create a disposable certificate');
+  const origin = `https://127.0.0.1:${await availablePort()}`;
+  const env = { ...process.env, APP_MODE: 'production', APP_ORIGIN: origin, APP_BIND: '127.0.0.1',
+    APP_DATA_DIR: join(directory, 'storage'), ADMIN_IP: '192.0.2.1', TLS_CERT_FILE: cert, TLS_KEY_FILE: key,
+    OTP_ENCRYPTION_KEY: 'aa'.repeat(32) };
+  const ca = await readFile(cert);
+  const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
+  let diagnostics = '';
+  server.stderr.on('data', chunk => { diagnostics += chunk; });
+  try {
+    await Promise.race([once(server.stdout, 'data'), once(server, 'exit').then(() => { throw Error(diagnostics); })]);
+    const request = (path, headers) => new Promise((resolve, reject) => {
+      https.get(origin + path, { ca, headers, agent: false }, response => {
+        response.resume();
+        resolve({ status: response.statusCode, headers: response.headers, protocol: response.socket.getProtocol() });
+      }).once('error', reject);
+    });
+    const page = await request('/');
+    assert.equal(page.status, 200);
+    assert.match(page.protocol, /^TLSv1\.[23]$/);
+    assert.match(page.headers['strict-transport-security'], /max-age=31536000/);
+    assert.equal((await request('/admin')).status, 404);
+    assert.equal((await request('/api/admin/bookings', { 'X-Forwarded-For': env.ADMIN_IP })).status, 404);
+    assert.match(cookie(loadConfig(env), 'fixture'), /^__Host-forma_session=fixture; HttpOnly; SameSite=Strict; Path=\/; Max-Age=1800; Secure$/);
   } finally {
     if (server.exitCode === null && server.signalCode === null) {
       server.kill();

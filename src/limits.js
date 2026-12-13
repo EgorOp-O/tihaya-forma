@@ -1,0 +1,32 @@
+function networkKey(ip) {
+  if (!ip.includes(':')) return ip;
+  const [left, right] = ip.split('::');
+  const head = left ? left.split(':') : [];
+  if (right !== undefined) {
+    const tail = right ? right.split(':') : [];
+    head.push(...Array(8 - head.length - tail.length).fill('0'), ...tail);
+  }
+  return head.slice(0, 4).join(':');
+}
+
+export function createBookingLimiter() {
+  const interval = 10 * 60 * 1000;
+  const maxTotal = 1024;
+  const perNetwork = 8;
+  const requests = new Map();
+  let expiresAt = 0;
+  let remaining = 0;
+  return (ip, now = Date.now()) => {
+    if (expiresAt <= now) {
+      requests.clear();
+      remaining = maxTotal;
+      expiresAt = now + interval;
+    }
+    const key = networkKey(ip);
+    const used = requests.get(key) ?? 0;
+    if (remaining === 0 || used >= perNetwork) return Math.ceil((expiresAt - now) / 1000);
+    requests.set(key, used + 1);
+    remaining--;
+    return 0;
+  };
+}

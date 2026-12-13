@@ -4,15 +4,17 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig } from './config.js';
-import { changeStatus, insertBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
+import { changeStatus, insertPublicBooking, listBookings, listWorkshops, openDatabase, statuses } from './db.js';
 import { cookie, csrfMatches, currentSession, getOtpKey, login, reserveLoginAttempt, usernameFormat } from './auth.js';
+import { createBookingLimiter } from './limits.js';
+import { sessionKey } from './secrets.js';
 import * as views from './views.js';
 
 const config = loadConfig();
 const otpKey = getOtpKey(config);
 const { db, contactsKey } = openDatabase(config.dataDir, otpKey, { server: true });
+const sessionIntegrityKey = sessionKey(otpKey);
 const limit = 4096;
-const bookingWindow = 10 * 60 * 1000;
 const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
 const assets = new Map([
   ['style.css', 'text/css; charset=utf-8'], ['app.js', 'text/javascript; charset=utf-8'],
@@ -23,9 +25,9 @@ const assets = new Map([
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const proxyHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
 const bookingId = /^[a-f0-9]{16}$/;
-const bookingRequests = new Map();
-const bookingVolume = new Map();
+const takeBookingAttempt = createBookingLimiter();
 let verifyingPassword = false;
+let nextLoginLimitLog = 0;
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -54,24 +56,34 @@ function requireMethod(req, res, method) {
 }
 
 function requireOrigin(req) {
-  if (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== config.origin.origin) {
+  const fetchSite = req.headersDistinct['sec-fetch-site'];
+  if (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== config.origin.origin
+    || (fetchSite && (fetchSite.length !== 1 || fetchSite[0] !== 'same-origin'))) {
     throw new RequestError(403, 'Источник запроса запрещён.');
   }
 }
 
 function requireCsrf(req, session) {
   requireOrigin(req);
-  if (!csrfMatches(session, req.headers['x-csrf-token'])) throw new RequestError(403, 'Недействительный защитный токен.');
+  if (req.headersDistinct['x-csrf-token']?.length !== 1 || !csrfMatches(session, req.headers['x-csrf-token'])) {
+    throw new RequestError(403, 'Недействительный защитный токен.');
+  }
 }
 
-function readJson(req, res) {
+function requireEmptyBody(req) {
+  if (req.headersDistinct['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {
+    throw new RequestError(400, 'Запрос не должен содержать тело.');
+  }
+}
+
+async function readJson(req, res, allowedFields) {
   const type = req.headers['content-type'] ?? '';
   if (req.headersDistinct['content-type']?.length !== 1 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(type)
     || req.headersDistinct['content-encoding']) {
     throw new RequestError(415, 'Отправьте JSON в UTF-8.');
   }
   if (Number(req.headers['content-length']) > limit) throw new RequestError(413, 'Слишком большой запрос.');
-  return new Promise((resolve, reject) => {
+  const body = await new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', chunk => {
@@ -97,27 +109,15 @@ function readJson(req, res) {
     });
     req.once('error', reject);
   });
+  if (Object.keys(body).some(key => !allowedFields.includes(key))) throw inputError();
+  return body;
 }
 
-function rateLimit(store, key, max, interval, res) {
-  const now = Date.now();
-  let slot = store.get(key);
-  if (!slot || slot.until <= now) {
-    if (store.size >= 4096) {
-      for (const [address, entry] of store) if (entry.until <= now) store.delete(address);
-      if (store.size >= 4096 && !store.has(key)) {
-        res.setHeader('Retry-After', '60');
-        throw new RequestError(429, 'Слишком много запросов. Попробуйте позже.');
-      }
-    }
-    slot = { count: 0, until: now + interval };
-    store.set(key, slot);
+function enforceQuota(res, retryAfter, message = 'Слишком много запросов. Попробуйте позже.') {
+  if (retryAfter > 0) {
+    res.setHeader('Retry-After', String(retryAfter));
+    throw new RequestError(429, message);
   }
-  if (slot.count >= max) {
-    res.setHeader('Retry-After', String(Math.ceil((slot.until - now) / 1000)));
-    throw new RequestError(429, 'Слишком много запросов. Попробуйте позже.');
-  }
-  slot.count++;
 }
 
 function inputError(message = 'Проверьте поля формы.') {
@@ -130,7 +130,6 @@ function audit(event) {
 
 function bookingFields(body) {
   const { workshop, name, email, guests, comment = '', consent } = body;
-  if (Object.keys(body).some(key => !['workshop', 'name', 'email', 'guests', 'comment', 'consent'].includes(key))) throw inputError();
   if (typeof workshop !== 'string' || !/^[a-z-]{1,40}$/.test(workshop)
     || !db.prepare('SELECT 1 FROM workshops WHERE slug = ?').get(workshop)) throw inputError('Выберите мастер-класс.');
   if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80 || /[\p{Cc}\p{Bidi_Control}]/u.test(name)) throw inputError('Укажите имя от 2 до 80 символов.');
@@ -152,11 +151,10 @@ async function publicApi(req, res, path, ip) {
   if (path === '/api/bookings') {
     requireMethod(req, res, 'POST');
     requireOrigin(req);
-    rateLimit(bookingRequests, ip, 8, bookingWindow, res);
-    const fields = bookingFields(await readJson(req, res));
-    rateLimit(bookingVolume, 'all', 160, bookingWindow, res);
+    enforceQuota(res, takeBookingAttempt(ip));
+    const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent']));
     const id = randomBytes(8).toString('hex');
-    if (!insertBooking(db, contactsKey, { id, ...fields })) throw new Error('Booking identifier already exists');
+    enforceQuota(res, insertPublicBooking(db, contactsKey, { id, ...fields }));
     return json(res, 201, { id, status: 'new' });
   }
   throw new RequestError(404, 'Ресурс не найден.');
@@ -166,21 +164,23 @@ async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/login') {
     requireMethod(req, res, 'POST');
     requireOrigin(req);
-    const { username, password, code } = await readJson(req, res);
+    const { username, password, code } = await readJson(req, res, ['username', 'password', 'code']);
     if (typeof username !== 'string' || !usernameFormat.test(username) || typeof password !== 'string'
       || password.length < 1 || password.length > 128 || typeof code !== 'string' || !/^[0-9]{6}$/.test(code)) throw inputError();
     if (verifyingPassword) {
       res.setHeader('Retry-After', '2');
       throw new RequestError(429, 'Проверка уже выполняется. Попробуйте ещё раз.');
     }
-    const retryAfter = reserveLoginAttempt(db);
-    if (retryAfter) {
-      res.setHeader('Retry-After', String(retryAfter));
-      throw new RequestError(429, 'Слишком много попыток входа. Попробуйте позже.');
+    const now = Date.now();
+    const retryAfter = reserveLoginAttempt(db, now);
+    if (retryAfter && now >= nextLoginLimitLog) {
+      audit('admin_login_rate_limited');
+      nextLoginLimitLog = now + retryAfter * 1000;
     }
+    enforceQuota(res, retryAfter, 'Слишком много попыток входа. Попробуйте позже.');
     verifyingPassword = true;
     try {
-      const token = await login(db, otpKey, ip, { username, password, code });
+      const token = await login(db, otpKey, sessionIntegrityKey, ip, { username, password, code });
       if (!token) {
         audit('admin_login_failed');
         throw new RequestError(401, 'Неверный логин, пароль или код.');
@@ -192,7 +192,7 @@ async function adminApi(req, res, path, query, ip) {
       verifyingPassword = false;
     }
   }
-  const session = currentSession(db, config, req, ip);
+  const session = currentSession(db, sessionIntegrityKey, config, req, ip);
   if (!session) throw new RequestError(401, 'Войдите в панель администратора.');
   if (path === '/api/admin/session') {
     requireMethod(req, res, 'GET');
@@ -201,6 +201,7 @@ async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/logout') {
     requireMethod(req, res, 'POST');
     requireCsrf(req, session);
+    requireEmptyBody(req);
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.hash);
     audit('admin_logout');
     res.setHeader('Set-Cookie', cookie(config, ''));
@@ -217,9 +218,9 @@ async function adminApi(req, res, path, query, ip) {
   if (parts.length === 5 && parts[3] === 'bookings' && bookingId.test(parts[4])) {
     requireMethod(req, res, 'PATCH');
     requireCsrf(req, session);
-    const { status, version } = await readJson(req, res);
+    const { status, version } = await readJson(req, res, ['status', 'version']);
     if (!statuses.includes(status) || !Number.isSafeInteger(version) || version < 1) throw inputError('Проверьте статус и версию заявки.');
-    const result = changeStatus(db, parts[4], status, version, session, ip);
+    const result = changeStatus(db, sessionIntegrityKey, parts[4], status, version, session, ip);
     if (result.error === 401) throw new RequestError(401, 'Войдите в панель администратора.');
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
@@ -258,13 +259,15 @@ async function handle(req, res) {
     if (adminPath && (ip !== config.adminIp || proxyHeaders.some(name => name in req.headers))) {
       throw new RequestError(404, 'Ресурс не найден.');
     }
+    if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
+    if (['GET', 'HEAD'].includes(req.method)) requireEmptyBody(req);
     if (adminPath && api) return await adminApi(req, res, path, query, ip);
     if (api) return await publicApi(req, res, path, ip);
     if (!['GET', 'HEAD'].includes(req.method)) {
       res.setHeader('Allow', 'GET, HEAD');
       throw new RequestError(405, 'Метод не поддерживается.');
     }
-    if (path === '/admin') return html(res, 200, views.admin(currentSession(db, config, req, ip)));
+    if (path === '/admin') return html(res, 200, views.admin(currentSession(db, sessionIntegrityKey, config, req, ip)));
     const asset = assets.get(path);
     if (asset) {
       res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -287,7 +290,7 @@ async function handle(req, res) {
   }
 }
 
-const options = { maxHeaderSize: 8192, headersTimeout: 8000, requestTimeout: 12000,
+const options = { maxHeaderSize: 8192, headersTimeout: 8000, requestTimeout: 12000, shouldUpgradeCallback: () => false,
   connectionsCheckingInterval: 1000, keepAliveTimeout: 3000 };
 const server = config.production ? https.createServer({ ...options, minVersion: 'TLSv1.2', handshakeTimeout: 8000,
   cert: readFileSync(config.tlsCert), key: readFileSync(config.tlsKey) }, handle) : http.createServer(options, handle);

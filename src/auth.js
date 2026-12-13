@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Secret, TOTP } from 'otpauth';
-import { privateDir, privateFile, transaction } from './db.js';
+import { activeSession, privateDir, privateFile, saveSession, transaction } from './db.js';
 import { seal, unseal } from './secrets.js';
 
 const scryptAsync = promisify(scrypt);
@@ -69,11 +69,12 @@ export function reserveLoginAttempt(db, now = Date.now()) {
   });
 }
 
-export async function login(db, key, ip, { username, password, code }) {
+export async function login(db, otpKey, sessionKey, ip, { username, password, code }) {
   const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(username);
   const candidate = await derivePassword(password, admin?.password_salt ?? dummySalt);
-  if (!timingSafeEqual(candidate, admin ? Buffer.from(admin.password_hash, 'hex') : dummyHash) || !admin) return null;
-  const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, username, key)) });
+  const expected = admin ? Buffer.from(admin.password_hash, 'hex') : dummyHash;
+  if (expected.length !== candidate.length || !timingSafeEqual(candidate, expected) || !admin) return null;
+  const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, username, otpKey)) });
   const timestamp = Date.now();
   const delta = otp.validate({ token: code, window: 1, timestamp });
   if (delta === null) return null;
@@ -84,7 +85,7 @@ export async function login(db, key, ip, { username, password, code }) {
     if (!consumed) return null;
     const token = randomBytes(32).toString('base64url');
     db.prepare('DELETE FROM sessions WHERE expires_at <= ? OR username = ?').run(timestamp, username);
-    db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)').run(hashToken(token), username, ip, timestamp + sessionSeconds * 1000);
+    saveSession(db, sessionKey, { hash: hashToken(token), username, ip, expiresAt: timestamp + sessionSeconds * 1000 });
     db.exec('DELETE FROM login_attempts');
     return token;
   });
@@ -94,16 +95,14 @@ export function cookie(config, token) {
   return `${config.cookieName}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${token ? sessionSeconds : 0}${config.production ? '; Secure' : ''}`;
 }
 
-export function currentSession(db, config, req, ip) {
+export function currentSession(db, key, config, req, ip) {
   const pairs = (req.headers.cookie ?? '').split(';').map(pair => pair.trim())
     .filter(pair => pair.startsWith(`${config.cookieName}=`));
   if (pairs.length !== 1) return null;
   const token = pairs[0].slice(config.cookieName.length + 1);
   if (!/^[\w-]{43}$/.test(token)) return null;
-  const hash = hashToken(token);
-  const session = db.prepare('SELECT username FROM sessions WHERE token_hash = ? AND ip = ? AND expires_at > ?')
-    .get(hash, ip, Date.now());
-  return session ? { ...session, hash, csrf: createHmac('sha256', token).update('forma:csrf').digest('base64url') } : null;
+  const session = activeSession(db, key, hashToken(token), ip);
+  return session ? { ...session, csrf: createHmac('sha256', token).update('forma:csrf').digest('base64url') } : null;
 }
 
 export function csrfMatches(session, value) {

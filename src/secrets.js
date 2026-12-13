@@ -1,7 +1,20 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export function bookingKey(masterKey) {
   return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:booking-contacts:v1', 32));
+}
+
+export function sessionKey(masterKey) {
+  return Buffer.from(hkdfSync('sha256', masterKey, '', 'tihaya-forma:admin-session:v1', 32));
+}
+
+export function sessionTag(key, { hash, username, ip, expiresAt }) {
+  return createHmac('sha256', key).update(JSON.stringify([hash, username, ip, expiresAt])).digest();
+}
+
+export function validSessionTag(key, session) {
+  return session.tag instanceof Uint8Array && session.tag.byteLength === 32
+    && timingSafeEqual(sessionTag(key, session), session.tag);
 }
 
 export function seal(value, context, key) {

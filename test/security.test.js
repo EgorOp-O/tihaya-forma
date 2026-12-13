@@ -7,8 +7,9 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { getOtpKey, provisionAdmin, reserveLoginAttempt } from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
-import { listBookings, openDatabase } from '../src/db.js';
-import { bookingKey, seal, unseal } from '../src/secrets.js';
+import { activeSession, changeStatus, insertBooking, insertPublicBooking, listBookings, openDatabase, saveSession, transaction } from '../src/db.js';
+import { createBookingLimiter } from '../src/limits.js';
+import { bookingKey, seal, sessionKey, unseal } from '../src/secrets.js';
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-security-'));
@@ -29,6 +30,18 @@ test('authenticated encryption rejects altered contacts and the wrong booking co
   const altered = Buffer.from(ciphertext, 'base64url');
   altered[altered.length - 1] ^= 1;
   assert.throws(() => unseal(altered.toString('base64url'), context, key));
+});
+
+test('public request rate is bounded across clients and IPv6 addresses share their network budget', () => {
+  const take = createBookingLimiter();
+  const now = 1000;
+  for (let i = 1; i <= 8; i++) assert.equal(take(`2001:db8:20:30::${i}`, now), 0);
+  assert.equal(take('2001:db8:20:30:1::1', now), 600);
+  assert.equal(take('2001:db8:20:31::1', now), 0);
+  assert.equal(take('192.0.2.1', now), 0);
+  for (let i = 0; i < 1014; i++) assert.equal(take(`2001:db8:${(i + 256).toString(16)}::1`, now), 0);
+  assert.equal(take('192.0.2.2', now), 600);
+  assert.equal(take('2001:db8:20:30::1', now + 600000), 0);
 });
 
 test('data directory cannot resolve through an alias into the repository', async t => {
@@ -57,6 +70,56 @@ test('login attempts remain limited after the database reopens', async t => {
   }
 });
 
+test('accepted booking limit persists and rejects a new write atomically', async t => {
+  const config = localConfig(await temporaryDirectory(t));
+  const key = getOtpKey(config);
+  const now = Date.now();
+  const fixture = { workshop: 'wheel', name: 'Проверка', email: 'limit@example.com', guests: 1, comment: '', createdAt: now };
+  const first = openDatabase(config.dataDir, key);
+  try {
+    transaction(first.db, () => {
+      for (let i = 0; i < 160; i++) {
+        const id = i.toString(16).padStart(16, '0');
+        insertBooking(first.db, first.contactsKey, { id, ...fixture });
+      }
+    });
+  } finally {
+    first.db.close();
+  }
+  const second = openDatabase(config.dataDir, key);
+  try {
+    const request = { id: 'fe00000000000000', ...fixture };
+    assert.equal(insertPublicBooking(second.db, second.contactsKey, request, now + 1000), 599);
+    assert.equal(second.db.prepare('SELECT count(*) AS total FROM bookings').get().total, 160);
+    assert.equal(insertPublicBooking(second.db, second.contactsKey, request, now + 600001), 0);
+  } finally {
+    second.db.close();
+  }
+});
+
+test('administrative session is signed, bound to its IP and expires on schedule', async t => {
+  const config = localConfig(await temporaryDirectory(t));
+  const rootKey = getOtpKey(config);
+  const key = sessionKey(rootKey);
+  const { db } = openDatabase(config.dataDir, rootKey);
+  try {
+    const username = 'session-fixture';
+    await provisionAdmin(db, rootKey, username, false);
+    const hash = randomBytes(32).toString('hex');
+    const ip = '192.0.2.1';
+    const now = Date.now();
+    saveSession(db, key, { hash, username, ip, expiresAt: now + 60000 });
+    assert.deepEqual(activeSession(db, key, hash, ip, now), { hash, username });
+    assert.equal(activeSession(db, key, hash, '192.0.2.2', now), null);
+    assert.equal(activeSession(db, key, hash, ip, now + 60000), null);
+    db.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(now + 120000, hash);
+    assert.equal(activeSession(db, key, hash, ip, now), null);
+    assert.deepEqual(changeStatus(db, key, '0123456789abcdef', 'confirmed', 1, { hash, username }, ip), { error: 401 });
+  } finally {
+    db.close();
+  }
+});
+
 test('migration preserves bookings and audit history while removing plaintext contacts', async t => {
   const config = localConfig(await temporaryDirectory(t));
   const key = getOtpKey(config);
@@ -69,11 +132,13 @@ test('migration preserves bookings and audit history while removing plaintext co
     legacy.exec(`
       PRAGMA secure_delete = OFF;
       DELETE FROM key_verifier;
+      ALTER TABLE sessions DROP COLUMN integrity_tag;
       ALTER TABLE bookings DROP COLUMN contact_ciphertext;
       ALTER TABLE bookings ADD COLUMN name TEXT NOT NULL DEFAULT '';
       ALTER TABLE bookings ADD COLUMN email TEXT NOT NULL DEFAULT '';
       ALTER TABLE bookings ADD COLUMN comment TEXT NOT NULL DEFAULT '';
     `);
+    legacy.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)').run('legacy-session', 'audit-admin', '192.0.2.1', Date.now() + 60000);
     legacy.prepare(`INSERT INTO bookings (id, workshop, guests, status, version, created_at, name, email, comment)
       VALUES (?, 'wheel', 1, 'confirmed', 2, 1000, ?, ?, ?)`).run(id, contacts.name, contacts.email, contacts.comment);
     legacy.prepare(`INSERT INTO booking_history (booking_id, username, from_status, to_status, changed_at)
@@ -91,6 +156,7 @@ test('migration preserves bookings and audit history while removing plaintext co
     assert.equal(db.prepare('SELECT to_status FROM booking_history WHERE booking_id = ?').get(id).to_status, 'confirmed');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(db.prepare('PRAGMA table_info(bookings)').all().some(column => column.name === 'email'), false);
+    assert.equal(db.prepare('SELECT count(*) AS total FROM sessions').get().total, 0);
   } finally {
     db.close();
   }

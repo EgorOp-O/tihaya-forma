@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { assertPrivateLocation } from './config.js';
-import { bookingKey, seal, unseal } from './secrets.js';
+import { bookingKey, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
 
 const workshops = [
   ['wheel', 'Гончарный круг', 'Почувствуйте ритм круга и сделайте свою первую чашу или пиалу.', 120, 75],
@@ -104,7 +104,7 @@ export function openDatabase(dataDir, masterKey, { server = false } = {}) {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS sessions (
           token_hash TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES admins(username),
-          ip TEXT NOT NULL, expires_at INTEGER NOT NULL
+          ip TEXT NOT NULL, expires_at INTEGER NOT NULL, integrity_tag BLOB NOT NULL
         ) STRICT;
         CREATE INDEX IF NOT EXISTS sessions_user ON sessions(username);
         CREATE TABLE IF NOT EXISTS login_attempts (
@@ -121,6 +121,9 @@ export function openDatabase(dataDir, masterKey, { server = false } = {}) {
       `);
       verifyStorageKey(db, masterKey, contactsKey);
       migrateContacts(db, contactsKey);
+      if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'integrity_tag')) {
+        db.exec("DELETE FROM sessions; ALTER TABLE sessions ADD COLUMN integrity_tag BLOB NOT NULL DEFAULT X''");
+      }
       const insert = db.prepare('INSERT OR IGNORE INTO workshops VALUES (?, ?, ?, ?, ?, ?)');
       workshops.forEach((row, index) => insert.run(...row, index));
     });
@@ -186,6 +189,30 @@ export function insertBooking(db, key, { id, workshop, name, email, guests, comm
     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`).run(id, workshop, guests, contactCiphertext, status, createdAt).changes;
 }
 
+export function insertPublicBooking(db, key, booking, now = Date.now()) {
+  const interval = 10 * 60 * 1000;
+  const maxBookings = 160;
+  return transaction(db, () => {
+    const oldest = db.prepare(`SELECT created_at FROM bookings WHERE created_at > ?
+      ORDER BY created_at DESC LIMIT 1 OFFSET ?`).get(now - interval, maxBookings - 1);
+    if (oldest) return Math.ceil((oldest.created_at + interval - now) / 1000);
+    if (!insertBooking(db, key, { ...booking, createdAt: now })) throw new Error('Booking identifier already exists');
+    return 0;
+  });
+}
+
+export function saveSession(db, key, session) {
+  const { hash, username, ip, expiresAt } = session;
+  db.prepare('INSERT INTO sessions (token_hash, username, ip, expires_at, integrity_tag) VALUES (?, ?, ?, ?, ?)')
+    .run(hash, username, ip, expiresAt, sessionTag(key, session));
+}
+
+export function activeSession(db, key, hash, ip, now = Date.now()) {
+  const row = db.prepare(`SELECT token_hash AS hash, username, ip, expires_at AS expiresAt, integrity_tag AS tag
+    FROM sessions WHERE token_hash = ? AND ip = ? AND expires_at > ?`).get(hash, ip, now);
+  return row && validSessionTag(key, row) ? { username: row.username, hash } : null;
+}
+
 export function listBookings(db, key, status, page) {
   const counts = { new: 0, confirmed: 0, declined: 0 };
   for (const row of db.prepare('SELECT status, count(*) AS total FROM bookings GROUP BY status').all()) {
@@ -201,11 +228,10 @@ export function listBookings(db, key, status, page) {
   return { bookings, counts, total, page, pageSize };
 }
 
-export function changeStatus(db, id, status, version, session, ip) {
+export function changeStatus(db, sessionKey, id, status, version, session, ip) {
   return transaction(db, () => {
-    const active = db.prepare('SELECT 1 FROM sessions WHERE token_hash = ? AND username = ? AND ip = ? AND expires_at > ?')
-      .get(session.hash, session.username, ip, Date.now());
-    if (!active) return { error: 401 };
+    const active = activeSession(db, sessionKey, session.hash, ip);
+    if (active?.username !== session.username) return { error: 401 };
     const current = db.prepare('SELECT status, version FROM bookings WHERE id = ?').get(id);
     if (!current) return { error: 404 };
     if (current.version !== version) return { error: 409 };
