@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { Secret, TOTP } from 'otpauth';
+import { canonicalIp, loadConfig } from '../src/config.js';
+import { getOtpKey, provisionAdmin } from '../src/auth.js';
+import { openDatabase } from '../src/db.js';
+
+async function availablePort() {
+  const listener = net.createServer();
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const port = listener.address().port;
+  listener.close();
+  await once(listener, 'close');
+  return port;
+}
+
+test('admin IP is an exact canonical address and production rejects unsafe configuration', () => {
+  assert.equal(canonicalIp('::ffff:127.0.0.1'), '127.0.0.1');
+  assert.equal(canonicalIp('2001:0DB8:0:0:0:0:0:1'), '2001:db8::1');
+  assert.equal(canonicalIp('203.0.113.0/24'), null);
+  assert.throws(() => loadConfig({ APP_MODE: 'production' }));
+  assert.throws(() => loadConfig({ APP_ORIGIN: 'http://0.0.0.0:3000' }));
+  assert.throws(() => loadConfig({ ADMIN_IP: '203.0.113.2' }));
+  const production = { APP_MODE: 'production', APP_ORIGIN: 'https://studio.example.com',
+    TLS_CERT_FILE: 'cert', TLS_KEY_FILE: 'key', OTP_ENCRYPTION_KEY: 'aa'.repeat(32) };
+  assert.throws(() => loadConfig({ ...production, ADMIN_IP: '::ffff:127.0.0.1' }));
+  assert.equal(loadConfig({ ...production, ADMIN_IP: '203.0.113.2' }).adminIp, '203.0.113.2');
+});
+
+test('visitor booking to authenticated admin status change', { timeout: 30000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
+  const origin = `http://127.0.0.1:${await availablePort()}`;
+  const env = { ...process.env, APP_MODE: 'local', APP_ORIGIN: origin, APP_DATA_DIR: join(directory, 'storage'), ADMIN_IP: '' };
+  const config = loadConfig(env);
+  const database = openDatabase(config.dataDir);
+  const credentials = await provisionAdmin(database, getOtpKey(config), 'test-admin', false);
+  database.close();
+
+  const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
+  let diagnostics = '';
+  server.stderr.on('data', chunk => { diagnostics += chunk; });
+  try {
+    await Promise.race([
+      once(server.stdout, 'data'),
+      once(server, 'exit').then(() => { throw new Error(diagnostics || 'Server stopped before listening'); }),
+    ]);
+    const request = (path, params) => fetch(`${origin}${path}`, params);
+    const write = (method, body, headers = {}) => ({ method, body: JSON.stringify(body),
+      headers: { Origin: origin, 'Content-Type': 'application/json', ...headers } });
+
+    for (const path of ['/', '/workshops', '/studio', '/booking', '/privacy', '/admin']) {
+      const response = await request(path);
+      assert.equal(response.status, 200, path);
+      assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+      assert.match(await response.text(), /<html lang="ru">/);
+    }
+    const catalog = await request('/api/workshops');
+    assert.equal((await catalog.json()).workshops.length, 3);
+    assert.equal((await request('/admin', { headers: { 'X-Forwarded-For': '127.0.0.1' } })).status, 404);
+    assert.equal((await request('/api/admin/login', write('POST', {}, { Forwarded: 'for=127.0.0.1' }))).status, 404);
+    assert.equal((await request('/api/admin/bookings')).status, 401);
+    for (const path of ['/studio.sqlite', '/otp.key', '/.env', '/assets/studio.sqlite']) {
+      assert.equal((await request(path)).status, 404, path);
+    }
+
+    const booking = { workshop: 'wheel', name: 'Посетитель', email: 'visitor@example.com', guests: 2, comment: 'Суббота', consent: true };
+    const wrongOrigin = await request('/api/bookings', write('POST', booking, { Origin: 'https://example.com' }));
+    assert.equal(wrongOrigin.status, 403);
+    assert.equal((await request('/api/bookings', write('POST', { ...booking, consent: false }))).status, 422);
+    const created = await request('/api/bookings', write('POST', booking));
+    assert.equal(created.status, 201);
+    const { id, status } = await created.json();
+    assert.match(id, /^[a-f0-9]{16}$/);
+    assert.equal(status, 'new');
+    assert.equal((await request('/api/bookings')).status, 405);
+
+    const otp = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) });
+    const code = otp.generate();
+    const login = { username: 'test-admin', password: credentials.password, code };
+    assert.equal((await request('/api/admin/login', write('POST', { ...login, password: 'wrong-password' }))).status, 401);
+    const loggedIn = await request('/api/admin/login', write('POST', login));
+    assert.equal(loggedIn.status, 204);
+    const rawCookie = loggedIn.headers.get('set-cookie');
+    assert.match(rawCookie, /HttpOnly; SameSite=Strict; Path=\//);
+    assert.equal((await request('/api/admin/login', write('POST', login))).status, 401);
+    const Cookie = rawCookie.split(';')[0];
+    const session = await request('/api/admin/session', { headers: { Cookie } });
+    const { csrf } = await session.json();
+    assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
+    const antiCsrf = { Cookie, 'X-CSRF-Token': csrf };
+
+    const adminBookings = await request('/api/admin/bookings?status=new', { headers: { Cookie } });
+    assert.equal(adminBookings.headers.get('cache-control'), 'no-store');
+    const page = await adminBookings.json();
+    assert.equal(page.counts.new, 1);
+    assert.equal(page.bookings[0].email, booking.email);
+
+    const target = `/api/admin/bookings/${id}`;
+    const update = { status: 'confirmed', version: page.bookings[0].version };
+    assert.equal((await request(target, write('PATCH', update, { Cookie }))).status, 403);
+    assert.equal((await request(target, write('PATCH', update, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
+    const changed = await request(target, write('PATCH', update, antiCsrf));
+    assert.deepEqual(await changed.json(), { id, status: 'confirmed', version: 2 });
+    assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 409);
+    const confirmed = await request('/api/admin/bookings?status=confirmed', { headers: { Cookie } });
+    assert.equal((await confirmed.json()).bookings[0].id, id);
+    assert.equal((await request('/api/admin/logout', write('POST', undefined, antiCsrf))).status, 204);
+    assert.equal((await request('/api/admin/bookings', { headers: { Cookie } })).status, 401);
+    assert.equal(diagnostics, '');
+  } finally {
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill();
+      await once(server, 'exit');
+    }
+  }
+});

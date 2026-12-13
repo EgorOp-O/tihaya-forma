@@ -1,0 +1,61 @@
+import { isIP } from 'node:net';
+import { homedir, platform } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const project = fileURLToPath(new URL('../', import.meta.url));
+
+export function canonicalIp(value) {
+  if (typeof value !== 'string' || value.includes('%')) return null;
+  if (isIP(value) === 4) return value;
+  if (isIP(value) !== 6) return null;
+  const address = new URL(`http://[${value}]`).hostname.slice(1, -1);
+  const mapped = /^::ffff:([a-f0-9]{1,4}):([a-f0-9]{1,4})$/.exec(address);
+  if (!mapped) return address;
+  const high = Number.parseInt(mapped[1], 16);
+  const low = Number.parseInt(mapped[2], 16);
+  return [high >> 8, high & 255, low >> 8, low & 255].join('.');
+}
+
+export function loadConfig(env = process.env) {
+  const mode = env.APP_MODE ?? 'local';
+  if (!['local', 'production'].includes(mode)) throw new Error('Проверьте APP_MODE.');
+  const production = mode === 'production';
+  const rawOrigin = env.APP_ORIGIN ?? (production ? '' : 'http://127.0.0.1:3000');
+  const origin = URL.parse(rawOrigin);
+  if (!origin || rawOrigin !== origin.origin || (production
+    ? origin.protocol !== 'https:'
+    : origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1')) {
+    throw new Error('Проверьте APP_ORIGIN. Нужен канонический адрес без пути.');
+  }
+
+  const adminIp = production ? canonicalIp(env.ADMIN_IP) : '127.0.0.1';
+  if (production && (!adminIp || adminIp === '::' || adminIp === '::1'
+    || adminIp === '0.0.0.0' || adminIp.startsWith('127.'))) {
+    throw new Error('В production укажите один точный IP администратора в ADMIN_IP.');
+  }
+  if (!production && env.ADMIN_IP && canonicalIp(env.ADMIN_IP) !== adminIp) {
+    throw new Error('Для внешнего IP нужны APP_MODE=production и HTTPS.');
+  }
+  const bind = production ? (env.APP_BIND ?? '0.0.0.0') : '127.0.0.1';
+  if (!isIP(bind)) throw new Error('Укажите IP-адрес в APP_BIND.');
+
+  const root = platform() === 'win32' ? env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+    : env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+  if (env.APP_DATA_DIR && !isAbsolute(env.APP_DATA_DIR)) {
+    throw new Error('APP_DATA_DIR должен быть абсолютным путём.');
+  }
+  const dataDir = resolve(env.APP_DATA_DIR || join(root, 'TihayaForma', mode));
+  const fromProject = relative(project, dataDir);
+  if (!fromProject || (!isAbsolute(fromProject) && fromProject !== '..' && !fromProject.startsWith(`..${sep}`))) {
+    throw new Error('Каталог данных должен находиться вне репозитория.');
+  }
+  if (production && (!env.TLS_CERT_FILE || !env.TLS_KEY_FILE || !/^[a-f0-9]{64}$/i.test(env.OTP_ENCRYPTION_KEY ?? ''))) {
+    throw new Error('Для production нужны TLS_CERT_FILE, TLS_KEY_FILE и OTP_ENCRYPTION_KEY (64 hex-символа).');
+  }
+  return Object.freeze({ production, origin, adminIp, bind, dataDir,
+    port: Number(origin.port || (production ? 443 : 80)),
+    tlsCert: env.TLS_CERT_FILE, tlsKey: env.TLS_KEY_FILE,
+    otpKey: production ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
+    cookieName: production ? '__Host-forma_session' : 'forma_session' });
+}

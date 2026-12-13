@@ -1,0 +1,285 @@
+openapi: 3.1.0
+info:
+  title: Тихая форма API
+  version: 1.0.0
+  description: >-
+    API каталога и записи на мастер-классы. Административные операции выполняются через закрытый доступ.
+servers:
+  - url: http://127.0.0.1:3000
+    description: Локальный запуск
+paths:
+  /api/workshops:
+    get:
+      operationId: listWorkshops
+      summary: Получить каталог мастер-классов
+      responses:
+        '200':
+          description: Каталог в порядке отображения
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workshops]
+                properties:
+                  workshops: {type: array, items: {$ref: '#/components/schemas/Workshop'}}
+  /api/bookings:
+    post:
+      operationId: createBooking
+      summary: Отправить заявку
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [workshop, name, email, guests, consent]
+              properties:
+                workshop: {type: string, pattern: '^[a-z-]{1,40}$', examples: [wheel]}
+                name: {type: string, minLength: 2, maxLength: 80}
+                email: {type: string, format: email, maxLength: 254}
+                guests: {type: integer, minimum: 1, maximum: 4}
+                comment: {type: string, maxLength: 500}
+                consent: {const: true}
+      responses:
+        '201':
+          description: Заявка принята
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status]
+                properties:
+                  id: {$ref: '#/components/schemas/BookingId'}
+                  status: {const: new}
+        '400': {$ref: '#/components/responses/BadJson'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '429': {$ref: '#/components/responses/RateLimit'}
+  /api/admin/login:
+    post:
+      operationId: adminLogin
+      summary: Войти по паролю и одноразовому коду
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, code]
+              properties:
+                username: {type: string, pattern: '^[a-z0-9][a-z0-9_-]{2,31}$'}
+                password: {type: string, format: password, minLength: 1, maxLength: 128}
+                code: {type: string, pattern: '^[0-9]{6}$'}
+      responses:
+        '204':
+          description: Вход выполнен
+          headers:
+            Set-Cookie:
+              description: Сессионный cookie администратора.
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadJson'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '422': {$ref: '#/components/responses/Validation'}
+        '429': {$ref: '#/components/responses/RateLimit'}
+  /api/admin/session:
+    get:
+      operationId: getAdminSession
+      summary: Проверить сессию и получить CSRF-токен
+      security: [{localSession: []}, {productionSession: []}]
+      responses:
+        '200':
+          description: Действующая сессия
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [username, csrf]
+                properties:
+                  username: {type: string}
+                  csrf: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/admin/logout:
+    post:
+      operationId: adminLogout
+      summary: Завершить сессию
+      security: [{localSession: []}, {productionSession: []}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Csrf'
+      responses:
+        '204':
+          description: Сессия удалена
+          headers:
+            Set-Cookie:
+              description: Заголовок удаления сессионного cookie.
+              schema: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/admin/bookings:
+    get:
+      operationId: listBookings
+      summary: Получить список заявок и счётчики по всем статусам
+      security: [{localSession: []}, {productionSession: []}]
+      parameters:
+        - name: status
+          in: query
+          schema: {$ref: '#/components/schemas/Status'}
+        - name: page
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 999999, default: 1}
+      responses:
+        '200':
+          description: Страница заявок от новых к старым
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bookings, counts, total, page, pageSize]
+                properties:
+                  bookings: {type: array, items: {$ref: '#/components/schemas/Booking'}}
+                  counts:
+                    type: object
+                    required: [new, confirmed, declined]
+                    properties:
+                      new: {type: integer, minimum: 0}
+                      confirmed: {type: integer, minimum: 0}
+                      declined: {type: integer, minimum: 0}
+                  total: {type: integer, minimum: 0, description: Число заявок в выбранном фильтре}
+                  page: {type: integer, minimum: 1}
+                  pageSize: {const: 20}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Validation'}
+  /api/admin/bookings/{id}:
+    patch:
+      operationId: updateBookingStatus
+      summary: Сменить статус заявки
+      security: [{localSession: []}, {productionSession: []}]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/BookingId'}
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status, version]
+              properties:
+                status: {$ref: '#/components/schemas/Status'}
+                version: {type: integer, minimum: 1, description: Версия из списка заявок}
+      responses:
+        '200':
+          description: Текущее состояние заявки
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, version]
+                properties:
+                  id: {$ref: '#/components/schemas/BookingId'}
+                  status: {$ref: '#/components/schemas/Status'}
+                  version: {type: integer, minimum: 1}
+        '400': {$ref: '#/components/responses/BadJson'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: Версия заявки устарела. Запросите актуальную версию и повторите изменение.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '422': {$ref: '#/components/responses/Validation'}
+components:
+  securitySchemes:
+    localSession: {type: apiKey, in: cookie, name: forma_session}
+    productionSession: {type: apiKey, in: cookie, name: __Host-forma_session}
+  parameters:
+    Origin:
+      name: Origin
+      in: header
+      required: true
+      description: Точное значение APP_ORIGIN. Браузер выставляет заголовок самостоятельно.
+      schema: {type: string, format: uri}
+    Csrf:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      schema: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    BookingId: {type: string, pattern: '^[a-f0-9]{16}$'}
+    Status: {type: string, enum: [new, confirmed, declined]}
+    Workshop:
+      type: object
+      required: [slug, title, description, duration, price]
+      properties:
+        slug: {type: string, examples: [wheel]}
+        title: {type: string}
+        description: {type: string}
+        duration: {type: integer, minimum: 1, description: Длительность в минутах}
+        price: {type: integer, minimum: 0, description: Цена в BYN за человека}
+    Booking:
+      type: object
+      required: [id, workshop, name, email, guests, comment, status, version, createdAt]
+      properties:
+        id: {$ref: '#/components/schemas/BookingId'}
+        workshop: {type: string, description: Название мастер-класса}
+        name: {type: string}
+        email: {type: string, format: email}
+        guests: {type: integer, minimum: 1, maximum: 4}
+        comment: {type: string}
+        status: {$ref: '#/components/schemas/Status'}
+        version: {type: integer, minimum: 1}
+        createdAt: {type: integer, description: Время создания в миллисекундах Unix}
+  responses:
+    BadJson:
+      description: Некорректный JSON или тело не является объектом
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Forbidden:
+      description: Origin или CSRF-токен не прошли проверку
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Unauthorized:
+      description: Сессия отсутствует или истекла либо данные для входа неверны
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    NotFound:
+      description: Ресурс отсутствует или административный шлюз доступа отклонил запрос
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    TooLarge:
+      description: Тело запроса больше 4096 байт
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    MediaType:
+      description: Поддерживается application/json в UTF‑8 без сжатия тела
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Validation:
+      description: Не пройдена проверка полей запроса
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    RateLimit:
+      description: Превышен лимит запросов или уже выполняется проверка пароля
+      headers:
+        Retry-After:
+          schema: {type: integer, minimum: 1}
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
