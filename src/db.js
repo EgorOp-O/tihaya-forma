@@ -42,13 +42,10 @@ foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
 function checkWindowsAcl(path, isDirectory, created = false) {
   if (process.platform !== 'win32') return;
   const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  // Keep the Windows profile and runtime settings PowerShell needs without passing application secrets.
-  const env = {};
-  for (const name of ['SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'Path', 'PATHEXT', 'TEMP', 'TMP',
-    'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
-    'ProgramData', 'ALLUSERSPROFILE', 'PUBLIC', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
-    'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS']) {
-    if (process.env[name] !== undefined) env[name] = process.env[name];
+  // Preserve the host's PowerShell settings, but keep application configuration out of the child process.
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (/^(?:OTP_|APP_|TLS_|ADMIN_|FORMA_|PSModulePath$)/i.test(name)) delete env[name];
   }
   const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsAcl, 'utf16le').toString('base64')],
     { windowsHide: true, timeout: 10000, env: { ...env, PSModulePath: join(dirname(shell), 'Modules'), FORMA_ACL_PATH: path,
