@@ -136,7 +136,7 @@ async function bookingFlow(t, offline) {
       assert.equal((await request(path)).status, 404, path);
     }
 
-    const booking = { workshop: 'wheel', name: 'Посетитель', email: 'visitor@example.com', guests: 2, comment: 'Суббота', consent: true };
+    const booking = { workshop: 'wheel', name: 'Посетитель', email: "visitor.o'connor@example.invalid", guests: 2, comment: 'Суббота', consent: true };
     const anotherForm = await formHeaders('/booking');
     assert.equal((await request('/api/bookings', write('POST', booking, {}))).status, 403);
     assert.equal((await request('/api/bookings', write('POST', booking, { Cookie: bookingForm.Cookie }))).status, 403);
@@ -162,7 +162,10 @@ async function bookingFlow(t, offline) {
     assert.equal((await request('/api/bookings', write('POST', { ...booking, website: 'filled' }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, name: 'Имя\u202e' }))).status, 422);
     assert.equal((await request('/api/bookings', write('POST', { ...booking, comment: 'x'.repeat(4100) }))).status, 413);
-    assert.equal((await request('/api/bookings', write('POST', booking, { ...bookingForm, 'Content-Type': 'text/plain' }))).status, 415);
+    const encodedForm = await request('/api/bookings', { method: 'POST', headers: {
+      ...bookingForm, Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded',
+    }, body: new URLSearchParams(booking) });
+    assert.equal(encodedForm.status, 415);
     const invalidJson = await request('/api/bookings', { method: 'POST', headers: { ...bookingForm, Origin: origin,
       'Content-Type': 'application/json' }, body: '{' });
     assert.equal(invalidJson.status, 400);
