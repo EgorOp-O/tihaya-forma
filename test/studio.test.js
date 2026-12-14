@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, chown, cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -99,14 +100,22 @@ async function bookingFlow(t, offline) {
     const write = (method, body, headers = bookingForm) => ({ method, body: JSON.stringify(body),
       headers: { Origin: origin, 'Content-Type': 'application/json', ...headers } });
 
+    const script = await request('/assets/app.js');
+    assert.equal(script.status, 200);
+    const hash = `sha384-${createHash('sha384').update(Buffer.from(await script.arrayBuffer())).digest('base64')}`;
     for (const path of ['/', '/workshops', '/studio', '/booking', '/privacy', '/admin']) {
       const response = await request(path);
       assert.equal(response.status, 200, path);
-      assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
-      assert.match(response.headers.get('content-security-policy'), /require-trusted-types-for 'script'/);
-      assert.match(response.headers.get('content-security-policy'), /trusted-types 'none'/);
-      assert.match(await response.text(), /<html lang="ru">/);
+      const policy = response.headers.get('content-security-policy');
+      assert.equal(policy.split('; ').find(directive => directive.startsWith('script-src ')), `script-src '${hash}'`);
+      assert.match(policy, /frame-ancestors 'none'/);
+      assert.match(policy, /require-trusted-types-for 'script'/);
+      assert.match(policy, /trusted-types 'none'/);
+      const page = await response.text();
+      assert.match(page, /<html lang="ru">/);
+      assert.ok(page.includes(`<script type="module" src="/assets/app.js" integrity="${hash}"></script>`));
     }
+    assert.equal((await request('/admin', { headers: { 'Sec-Fetch-Site': 'none' } })).status, 200);
     const catalog = await request('/api/workshops');
     assert.equal((await catalog.json()).workshops.length, 3);
     const head = await request('/api/workshops', { method: 'HEAD' });
@@ -132,6 +141,13 @@ async function bookingFlow(t, offline) {
     assert.equal((await request('/api/admin/login', write('POST', {}, { Forwarded: 'for=127.0.0.1' }))).status, 404);
     assert.equal((await request('/api/admin/session')).status, 401);
     assert.equal((await request('/api/admin/bookings')).status, 401);
+    for (const site of ['same-site', 'cross-site']) {
+      const headers = { 'Sec-Fetch-Site': site };
+      const privatePage = await request('/admin', { headers });
+      assert.equal(privatePage.status, 404);
+      assert.equal(privatePage.headers.has('set-cookie'), false);
+      assert.equal((await request('/api/admin/session', { headers })).status, 404);
+    }
     for (const path of ['/studio.sqlite', '/otp.key', '/.env', '/assets/studio.sqlite']) {
       assert.equal((await request(path)).status, 404, path);
     }

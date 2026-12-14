@@ -1,7 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, holdStorageLease, insertPublicBooking, listBookings, listWorkshops, openDatabase, releaseContact, statuses } from './db.js';
@@ -12,6 +11,7 @@ import { createBookingLimiter, createConnectionLimiter, createRateLimiter, netwo
 import { scopedRef, sessionKey } from './secrets.js';
 import { loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
+import { assets, appScript } from './assets.js';
 import * as views from './views.js';
 
 const config = loadConfig();
@@ -23,20 +23,8 @@ const { db, vault } = await openDatabase(config.dataDir, otpKey, { server: true,
 const sessionIntegrityKey = sessionKey(otpKey);
 const limit = 4096;
 const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
-const assets = new Map([
-  ['style.css', 'text/css; charset=utf-8'], ['app.js', 'text/javascript; charset=utf-8'],
-  ['favicon.png', 'image/png'], ['hero.webp', 'image/webp'], ['wheel.webp', 'image/webp'],
-  ['handbuilding.webp', 'image/webp'], ['glazing.webp', 'image/webp'],
-].map(([file, type]) => {
-  const url = new URL(`../public/${file}`, import.meta.url);
-  const body = readFileSync(url);
-  return [`/assets/${file}`, { type, body, etag: '"' + createHash('sha256').update(body).digest('base64url') + '"',
-    modified: Math.floor(statSync(url).mtimeMs / 1000) * 1000 }];
-}));
-assets.set('/favicon.ico', assets.get('/assets/favicon.png'));
-
 const csp = [
-  "default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self'", "connect-src 'self'",
+  "default-src 'none'", `script-src '${appScript.integrity}'`, "style-src 'self'", "img-src 'self'", "connect-src 'self'",
   "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "worker-src 'none'",
   "object-src 'none'", "frame-src 'none'", "media-src 'none'", "manifest-src 'self'",
   "require-trusted-types-for 'script'", "trusted-types 'none'",
@@ -49,6 +37,7 @@ const takeConnection = createRateLimiter({ interval: 1000, maxTotal: 240, perNet
 const takeAdminConnection = createRateLimiter({ interval: 1000, maxTotal: 120, perNetwork: config.peerConnections });
 const trackConnection = createConnectionLimiter(config.peerConnections);
 const trackAdminConnection = createConnectionLimiter(config.peerConnections);
+const socketsWithResponse = new WeakSet();
 let verifyingPassword = false;
 const limitEvents = {};
 const requestCounts = {};
@@ -87,6 +76,12 @@ function requireOrigin(req) {
     || (fetchSite && (fetchSite.length !== 1 || fetchSite[0] !== 'same-origin'))) {
     throw new RequestError(403, 'Источник запроса запрещён.');
   }
+}
+
+function adminBrowserAllowed(req) {
+  const site = req.headersDistinct['sec-fetch-site'];
+  return !site || (site.length === 1 && (site[0] === 'same-origin' ||
+    (site[0] === 'none' && (req.method === 'GET' || req.method === 'HEAD'))));
 }
 
 function requireCsrf(req, session) {
@@ -384,6 +379,7 @@ function reportError(error, requestId) {
 }
 
 async function handle(req, res) {
+  socketsWithResponse.add(req.socket);
   const requestId = randomUUID();
   res.setHeader('X-Request-Id', requestId);
   res.setHeader('Content-Security-Policy', csp);
@@ -414,7 +410,7 @@ async function handle(req, res) {
     const identity = clientIdentity(config, req);
     if (!identity) throw new RequestError(adminPath ? 404 : 403, 'Доступ запрещён.');
     const { ip } = identity;
-    const allowedAdmin = adminPath && config.adminAddressAllowed(ip) && identity.adminTransport();
+    const allowedAdmin = adminPath && adminBrowserAllowed(req) && config.adminAddressAllowed(ip) && identity.adminTransport();
     if (config.production) {
       const retryAfter = (allowedAdmin ? takeAdminRequest : takePublicRequest)(ip);
       enforceQuota(res, retryAfter, undefined, allowedAdmin ? 'admin_requests' : 'public_requests');
@@ -481,9 +477,12 @@ const server = config.production ? https.createServer({ ...options, ...tls, hand
 server.maxRequestsPerSocket = 100;
 server.maxConnections = config.maxConnections;
 server.setTimeout(15000, socket => socket.destroy());
-server.on('checkContinue', (_req, res) => res.writeHead(417, { Connection: 'close' }).end());
+server.on('checkContinue', (req, res) => {
+  socketsWithResponse.add(req.socket);
+  res.writeHead(417, { Connection: 'close' }).end();
+});
 server.on('clientError', (error, socket) => {
-  if (!socket.writable || error.code === 'ECONNRESET') return socket.destroy();
+  if (!socket.writable || socketsWithResponse.has(socket) || error.code === 'ECONNRESET') return socket.destroy();
   const status = error.code === 'HPE_HEADER_OVERFLOW' ? '431 Request Header Fields Too Large' : '400 Bad Request';
   socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 });

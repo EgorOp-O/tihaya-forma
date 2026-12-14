@@ -1,3 +1,5 @@
+import { appScript } from './assets.js';
+
 const art = {
   wheel: { file: 'wheel', alt: 'Глиняные чаши на столе в мастерской' },
   handbuilding: { file: 'handbuilding', alt: 'Кружки и пиалы ручной лепки на льняной ткани' },
@@ -15,7 +17,7 @@ function layout(title, path, body, admin = false) {
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f6f2e9"><meta name="description" content="Тихая форма — камерная студия керамики в Минске.">
 <title>${title ? `${title} · ` : ''}Тихая форма${title ? '' : ' — студия керамики в Минске'}</title>
-<link rel="icon" href="/assets/favicon.png"><link rel="stylesheet" href="/assets/style.css"><script type="module" src="/assets/app.js"></script>
+<link rel="icon" href="/assets/favicon.png"><link rel="stylesheet" href="/assets/style.css"><script type="module" src="${appScript.path}" integrity="${appScript.integrity}"></script>
 </head><body><a class="skip" href="#content">К содержанию</a>
 <header class="top"><div class="wrap top-inner">${wordmark}${admin
     ? '<a class="admin-back" href="/">← На сайт</a>'
