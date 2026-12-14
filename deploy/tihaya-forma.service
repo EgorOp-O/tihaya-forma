@@ -27,7 +27,7 @@ LimitNOFILE=4096
 TasksMax=64
 MemoryMax=512M
 LogRateLimitIntervalSec=30s
-LogRateLimitBurst=100
+LogRateLimitBurst=500
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

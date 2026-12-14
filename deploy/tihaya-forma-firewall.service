@@ -1,0 +1,16 @@
+[Unit]
+Description=Tihaya Forma VPS packet filter
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/tihaya-forma/host.nft
+ExecReload=/usr/sbin/nft -f /etc/tihaya-forma/host.nft
+ExecStop=/usr/sbin/nft destroy table inet tihaya_forma_host
+
+[Install]
+WantedBy=multi-user.target

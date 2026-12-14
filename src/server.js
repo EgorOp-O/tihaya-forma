@@ -51,6 +51,9 @@ const trackConnection = createConnectionLimiter(config.peerConnections);
 const trackAdminConnection = createConnectionLimiter(config.peerConnections);
 let verifyingPassword = false;
 const limitEvents = {};
+const requestCounts = {};
+let nextLoginLimitAudit = 0;
+let nextRequestErrorLog = 0;
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -145,7 +148,7 @@ async function readJson(req, res, allowedFields) {
 
 function enforceQuota(res, retryAfter, message = 'Слишком много запросов. Попробуйте позже.', event = 'rate_limit') {
   if (retryAfter > 0) {
-    res.limitEvent = event;
+    if (config.production) countLimitEvent(event);
     res.setHeader('Retry-After', String(retryAfter));
     throw new RequestError(429, message);
   }
@@ -165,9 +168,14 @@ function countLimitEvent(event) {
 
 if (config.production) {
   setInterval(() => {
-    if (Object.keys(limitEvents).length === 0) return;
-    audit('traffic_limits', { counts: { ...limitEvents } });
-    for (const event of Object.keys(limitEvents)) delete limitEvents[event];
+    if (Object.keys(requestCounts).length) {
+      audit('traffic_summary', { intervalSeconds: 60, responses: { ...requestCounts } });
+      for (const status of Object.keys(requestCounts)) delete requestCounts[status];
+    }
+    if (Object.keys(limitEvents).length) {
+      audit('traffic_limits', { counts: { ...limitEvents } });
+      for (const event of Object.keys(limitEvents)) delete limitEvents[event];
+    }
   }, 60000).unref();
 }
 
@@ -196,13 +204,11 @@ async function publicApi(req, res, path, ip) {
     requireMethod(req, res, 'POST');
     requireFormToken(req, 'booking');
     const requestRetry = takeBookingAttempt(ip);
-    if (requestRetry && config.production) countLimitEvent('booking_requests');
-    enforceQuota(res, requestRetry);
+    enforceQuota(res, requestRetry, undefined, 'booking_requests');
     const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent', 'website']));
     const id = randomBytes(8).toString('hex');
     const source = scopedRef(vault.trafficKey, 'booking-source', networkKey(ip));
     const storageRetry = await insertPublicBooking(db, vault, { id, ...fields }, Date.now(), source);
-    if (storageRetry && config.production) countLimitEvent('booking_capacity');
     enforceQuota(res, storageRetry, undefined, 'booking_capacity');
     return json(res, 201, { id, status: 'new' });
   }
@@ -218,13 +224,16 @@ async function adminApi(req, res, path, query, ip) {
       || password.length < 1 || password.length > 128 || typeof code !== 'string'
       || !(otpFormat.test(code) || recoveryFormat.test(code))) throw inputError();
     if (verifyingPassword) {
-      res.setHeader('Retry-After', '2');
-      throw new RequestError(429, 'Проверка уже выполняется. Попробуйте ещё раз.');
+      enforceQuota(res, 2, 'Проверка уже выполняется. Попробуйте ещё раз.', 'password_busy');
     }
     const usernameRef = scopedRef(vault.trafficKey, 'login-user', username);
     const source = scopedRef(vault.trafficKey, 'login-source', networkKey(ip));
     const retryAfter = reserveLoginAttempt(db, source, usernameRef);
-    if (retryAfter) audit('admin_login_rate_limited', { usernameRef });
+    const now = Date.now();
+    if (retryAfter && (!config.production || now >= nextLoginLimitAudit)) {
+      audit('admin_login_rate_limited', { usernameRef });
+      nextLoginLimitAudit = now + 60000;
+    }
     enforceQuota(res, retryAfter, 'Слишком много попыток входа. Попробуйте позже.', 'admin_login');
     verifyingPassword = true;
     try {
@@ -310,8 +319,7 @@ async function adminApi(req, res, path, query, ip) {
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
     if (contactRequest) {
-      if (result.retryAfter) countLimitEvent('contact_reads');
-      enforceQuota(res, result.retryAfter, 'Лимит просмотра контактов исчерпан. Попробуйте позже.');
+      enforceQuota(res, result.retryAfter, 'Лимит просмотра контактов исчерпан. Попробуйте позже.', 'contact_reads');
       audit('admin_contact_released', { actorRef: session.username, bookingId: parts[4], version });
       return json(res, 200, result.contact);
     }
@@ -377,7 +385,6 @@ function reportError(error, requestId) {
 
 async function handle(req, res) {
   const requestId = randomUUID();
-  const start = performance.now();
   res.setHeader('X-Request-Id', requestId);
   res.setHeader('Content-Security-Policy', csp);
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -398,9 +405,10 @@ async function handle(req, res) {
   const path = rawPath.length > 1 ? rawPath.replace(/\/$/, '') : rawPath;
   const allow = routeMethods(path);
   const api = path.startsWith('/api/');
-  if (config.production) res.once('finish', () => audit('access', { requestId, method: req.method,
-    path: allow ? path.replace(/\/[a-f0-9]{16}(?=\/|$)/, '/{id}') : '(unknown)',
-    status: res.statusCode, ms: Math.round(performance.now() - start), limit: res.limitEvent }));
+  if (config.production) res.once('finish', () => {
+    const family = Math.trunc(res.statusCode / 100) + 'xx';
+    requestCounts[family] = (requestCounts[family] ?? 0) + 1;
+  });
   try {
     const adminPath = path === '/admin' || path === '/api/admin' || path.startsWith('/api/admin/');
     const identity = clientIdentity(config, req);
@@ -409,8 +417,7 @@ async function handle(req, res) {
     const allowedAdmin = adminPath && config.adminAddressAllowed(ip) && identity.adminTransport();
     if (config.production) {
       const retryAfter = (allowedAdmin ? takeAdminRequest : takePublicRequest)(ip);
-      if (retryAfter) countLimitEvent(allowedAdmin ? 'admin_requests' : 'public_requests');
-      enforceQuota(res, retryAfter);
+      enforceQuota(res, retryAfter, undefined, allowedAdmin ? 'admin_requests' : 'public_requests');
     }
     if (req.headersDistinct.host?.length !== 1 || req.headers.host !== config.origin.host) throw new RequestError(421, 'Адрес сервера не совпадает.');
     if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(rawPath) || rawPath.startsWith('//')
@@ -449,7 +456,14 @@ async function handle(req, res) {
     const sqliteCode = error.code === 'ERR_SQLITE_ERROR' ? error.errcode & 0xff : 0;
     const unavailable = [5, 6, 13].includes(sqliteCode);
     const status = error instanceof RequestError ? error.status : unavailable ? 503 : 500;
-    if (status === 500) reportError(error, requestId);
+    if (status === 500) {
+      if (config.production) countLimitEvent('request_errors');
+      const now = Date.now();
+      if (!config.production || now >= nextRequestErrorLog) {
+        reportError(error, requestId);
+        nextRequestErrorLog = now + 10000;
+      }
+    }
     if (sqliteCode === 13 && config.production) countLimitEvent('storage_full');
     if (unavailable) res.setHeader('Retry-After', sqliteCode === 13 ? '60' : '1');
     const message = error instanceof RequestError ? error.message : unavailable ? 'Хранилище временно недоступно. Попробуйте позже.' : 'Внутренняя ошибка сервера.';

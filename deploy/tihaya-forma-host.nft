@@ -1,0 +1,20 @@
+#!/usr/sbin/nft -f
+# Host rules for the VPS behind a public HTTPS tunnel.
+destroy table inet tihaya_forma_host
+
+table inet tihaya_forma_host {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        ct state invalid drop
+        ct state established,related accept
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        # The provider maps the external SSH port to TCP 22 in the guest.
+        tcp dport 22 ct state new accept
+        counter drop
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+}
