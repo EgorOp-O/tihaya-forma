@@ -12,6 +12,7 @@ paths:
     get:
       operationId: listWorkshops
       summary: Получить каталог мастер-классов
+      description: Отдельный сайт может читать каталог без передачи сессии, если его origin добавлен в CATALOG_CORS_ORIGINS.
       responses:
         '200':
           description: Каталог в порядке отображения
@@ -28,7 +29,11 @@ paths:
     post:
       operationId: createBooking
       summary: Отправить заявку
-      description: Откройте /booking и сохраните cookie forma_booking_form (в HTTPS-режиме __Host-forma_booking_form). Передайте значение скрытого поля csrf_token в X-CSRF-Token.
+      description: >-
+        Откройте /booking и сохраните cookie forma_booking_form (в HTTPS-режиме __Host-forma_booking_form).
+        Передайте значение скрытого поля csrf_token в X-CSRF-Token.
+        При повторе запроса с тем же токеном и теми же данными сервер возвращает исходный номер заявки.
+        Лимит попыток действует и на повторы.
       parameters:
         - $ref: '#/components/parameters/Origin'
         - $ref: '#/components/parameters/FormCsrf'
@@ -50,7 +55,7 @@ paths:
                 website: {const: '', description: Скрытое поле формы. Оставьте пустым или опустите.}
       responses:
         '201':
-          description: Заявка принята
+          description: Заявка принята или найдена ранее принятая заявка для этого повтора. Статус в ответе описывает результат создания.
           content:
             application/json:
               schema:

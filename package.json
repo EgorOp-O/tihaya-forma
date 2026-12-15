@@ -19,7 +19,8 @@
     "bookings:export": "node --env-file-if-exists=.env src/manage.js bookings:export",
     "admin:create": "node --env-file-if-exists=.env src/manage.js admin:create",
     "admin:reset": "node --env-file-if-exists=.env src/manage.js admin:reset",
-    "test": "node --test"
+    "test": "node --test",
+    "benchmark:history": "node scripts/benchmark-history.js"
   },
   "dependencies": {
     "jose": "6.3.1",

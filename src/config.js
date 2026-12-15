@@ -82,6 +82,13 @@ export function loadConfig(env = process.env) {
   }
   const bind = production ? (env.APP_BIND ?? '0.0.0.0') : '127.0.0.1';
   if (!isIP(bind)) throw new Error('Укажите IP-адрес в APP_BIND.');
+  const catalogOrigins = new Set((env.CATALOG_CORS_ORIGINS ?? '').split(',').map(value => value.trim()).filter(Boolean));
+  for (const value of catalogOrigins) {
+    const url = URL.parse(value);
+    if (!url || url.origin !== value || (url.protocol !== 'https:' && (production || url.protocol !== 'http:'))) {
+      throw new Error('CATALOG_CORS_ORIGINS должен содержать точные адреса сайтов без пути. В production нужен HTTPS.');
+    }
+  }
   const trustProxy = env.TRUST_PROXY === '1';
   if (trustProxy && !production) throw new Error('TRUST_PROXY требует production.');
   if (!trustProxy && production && (adminAddressAllowed('127.0.0.1') || adminAddressAllowed('::1'))) {
@@ -139,7 +146,7 @@ export function loadConfig(env = process.env) {
     throw new Error('Проверьте SECURITY_CONTACT.');
   }
   return Object.freeze({ production, origin, adminIp, adminAddressAllowed, trustedProxy, proxyCertificate, adminCa, adminCertFingerprint, bind, dataDir,
-    securityContact, hstsPreload: env.HSTS_PRELOAD === '1',
+    securityContact, hstsPreload: env.HSTS_PRELOAD === '1', catalogOrigins,
     port: bounded(env, 'APP_PORT', Number(origin.port || (production ? 443 : 80)), 1, 65535),
     peerConnections: bounded(env, 'PEER_CONNECTIONS', 64, 8, 512),
     maxConnections: bounded(env, 'MAX_CONNECTIONS', 512, 64, 2048),

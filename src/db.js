@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, openSync, closeSync, renameSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { constants as sqlite, DatabaseSync } from 'node:sqlite';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
 import { adminIdentityKey, adminLookup, bookingKey, keyId, passwordContext, passwordKey, peerRef, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
 import { bookingTag, contactContext as storedContactContext, contactVault, encryptForRecipient, readContact, storeContact, verifyBooking } from './contacts.js';
@@ -17,6 +17,32 @@ const workshops = [
 export const statuses = ['new', 'confirmed', 'declined'];
 export const pageSize = 20;
 const idleTimeout = 10 * 60 * 1000;
+
+const serverTables = new Map([
+  ['workshops', 'r'], ['bookings', 'ri'], ['admins', 'r'], ['sessions', 'rid'],
+  ['login_budgets', 'rid'], ['booking_sources', 'rid'], ['booking_retries', 'rid'],
+  ['protected_state', 'ri'], ['contact_reads', 'rid'], ['recovery_codes', 'rd'],
+  ['key_verifier', 'r'], ['booking_history', 'ri'],
+]);
+const serverUpdates = new Map([
+  ['bookings', new Set(['status', 'version', 'integrity_tag'])],
+  ['admins', new Set(['last_step', 'password_salt', 'password_ciphertext'])],
+  ['sessions', new Set(['idle_until', 'integrity_tag'])],
+]);
+const tableActions = new Map([[sqlite.SQLITE_READ, 'r'], [sqlite.SQLITE_INSERT, 'i'], [sqlite.SQLITE_DELETE, 'd']]);
+
+function authorizeServerSql(action, table, column, database, schemaObject) {
+  if (schemaObject) return sqlite.SQLITE_DENY;
+  if (action === sqlite.SQLITE_SELECT || action === sqlite.SQLITE_TRANSACTION ||
+      (action === sqlite.SQLITE_FUNCTION && column === 'count')) return sqlite.SQLITE_OK;
+  const operation = tableActions.get(action);
+  // SQLite reports a table-only read such as count(*) with no column or database.
+  const tableOnlyRead = action === sqlite.SQLITE_READ && column === '' && database === null;
+  if (database !== 'main' && !tableOnlyRead) return sqlite.SQLITE_DENY;
+  if (operation && serverTables.get(table)?.includes(operation)) return sqlite.SQLITE_OK;
+  if (action === sqlite.SQLITE_UPDATE && serverUpdates.get(table)?.has(column)) return sqlite.SQLITE_OK;
+  return sqlite.SQLITE_DENY;
+}
 
 const windowsAcl = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -152,6 +178,11 @@ export async function openDatabase(dataDir, masterKey, { server = false, recipie
       ) STRICT;
       CREATE INDEX IF NOT EXISTS booking_sources_window ON booking_sources(source, created_at DESC);
       CREATE INDEX IF NOT EXISTS booking_sources_expiry ON booking_sources(created_at);
+      CREATE TABLE IF NOT EXISTS booking_retries (
+        ref TEXT PRIMARY KEY, booking_id TEXT NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS booking_retries_expiry ON booking_retries(expires_at);
       CREATE TABLE IF NOT EXISTS protected_state (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS contact_reads (
         id INTEGER PRIMARY KEY, accessed_at INTEGER NOT NULL
@@ -196,7 +227,10 @@ export async function openDatabase(dataDir, masterKey, { server = false, recipie
     const insert = db.prepare('INSERT OR IGNORE INTO workshops VALUES (?, ?, ?, ?, ?, ?)');
     workshops.forEach((row, index) => insert.run(...row, index));
     db.exec('COMMIT');
-    if (server) db.exec('PRAGMA busy_timeout = 150');
+    if (server) {
+      db.exec('PRAGMA busy_timeout = 150');
+      db.setAuthorizer(authorizeServerSql);
+    }
     return { db, vault };
   } catch (error) {
     if (db.isTransaction) db.exec('ROLLBACK');
@@ -434,6 +468,7 @@ export function listWorkshops(db) {
 export function purgeBookings(db, vault, before) {
   return transaction(db, () => {
     verifyHistory(db, vault.key);
+    db.prepare('DELETE FROM booking_retries WHERE expires_at <= ?').run(Date.now());
     db.prepare('DELETE FROM booking_history WHERE booking_id IN (SELECT id FROM bookings WHERE created_at < ?)').run(before);
     const result = db.prepare('DELETE FROM bookings WHERE created_at < ?').run(before);
     if (result.changes) rebuildHistory(db, vault.key);
@@ -466,9 +501,18 @@ export function insertBooking(db, vault, booking) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`).run(id, workshop, guests, contactCiphertext, status, createdAt, tag, recipientId).changes;
 }
 
-export async function insertPublicBooking(db, vault, booking, now = Date.now(), source = null) {
+export async function insertPublicBooking(db, vault, booking, now = Date.now(), source = null, retryRef = null) {
   const envelope = vault.recipient ? await encryptForRecipient(vault.recipient, booking) : null;
   return transaction(db, () => {
+    if (retryRef) {
+      db.prepare('DELETE FROM booking_retries WHERE expires_at <= ?').run(now);
+      const previous = db.prepare(`SELECT b.* FROM booking_retries r JOIN bookings b ON b.id = r.booking_id
+        WHERE r.ref = ?`).get(retryRef);
+      if (previous) {
+        verifyBooking(vault, previous);
+        return { id: previous.id };
+      }
+    }
     const readBudget = db.prepare(`SELECT created_at FROM bookings WHERE created_at > ?
       ORDER BY created_at DESC LIMIT 1 OFFSET ?`);
     const shortWindow = 10 * 60 * 1000;
@@ -481,11 +525,12 @@ export async function insertPublicBooking(db, vault, booking, now = Date.now(), 
     if (short || daily || sourceDaily) {
       const until = Math.max(short ? short.created_at + shortWindow : 0, daily ? daily.created_at + dailyWindow : 0,
         sourceDaily ? sourceDaily.created_at + dailyWindow : 0);
-      return Math.ceil((until - now) / 1000);
+      return { retryAfter: Math.ceil((until - now) / 1000) };
     }
     if (!insertBooking(db, vault, { ...booking, envelope, createdAt: now })) throw new Error('Booking identifier already exists');
     if (source) db.prepare('INSERT INTO booking_sources (source, created_at) VALUES (?, ?)').run(source, now);
-    return 0;
+    if (retryRef) db.prepare('INSERT INTO booking_retries VALUES (?, ?, ?)').run(retryRef, booking.id, now + 3600000);
+    return { id: booking.id };
   });
 }
 

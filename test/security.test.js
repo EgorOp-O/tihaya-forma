@@ -26,6 +26,27 @@ function localConfig(directory) {
   return loadConfig({ APP_MODE: 'local', APP_DATA_DIR: join(directory, 'storage') });
 }
 
+test('the HTTP database connection allows application queries and rejects maintenance operations', async t => {
+  const config = localConfig(await temporaryDirectory(t));
+  const key = getOtpKey(config);
+  const { db } = await openDatabase(config.dataDir, key, { server: true });
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS total FROM workshops').get().total, 3);
+    for (const sql of [
+      "ATTACH DATABASE ':memory:' AS extra",
+      'CREATE TABLE scratch (id INTEGER)',
+      'PRAGMA foreign_keys = OFF',
+      'SELECT name FROM sqlite_schema',
+      'UPDATE bookings SET contact_ciphertext = ?',
+      'DELETE FROM bookings',
+    ]) {
+      assert.throws(() => db.prepare(sql), /not authorized|prohibited/);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 test('a verified backup restores encrypted bookings and history without carrying over active sessions', async t => {
   const directory = await temporaryDirectory(t);
   const config = localConfig(directory);
@@ -97,7 +118,7 @@ test('an offline recipient protects earlier and new contacts, including after ba
   try {
     const { db, vault } = protectedDb;
     assert.throws(() => insertBooking(db, vault, second), /контактов/);
-    assert.equal(await insertPublicBooking(db, vault, second), 0);
+    assert.deepEqual(await insertPublicBooking(db, vault, second), { id: second.id });
     const list = listBookings(db, vault, '', 1);
     assert.equal(list.contactMode, 'offline');
     assert.equal(list.total, 2);
@@ -142,13 +163,13 @@ test('recipient and master rotation preserve both generations, admin credentials
   const session = { username: ref, hash: randomBytes(32).toString('hex'), ip: '192.0.2.1', expiresAt: Date.now() + 1800000 };
   try {
     credentials = await provisionAdmin(first.db, old, username, false, first.vault.trafficKey);
-    assert.equal(await insertPublicBooking(first.db, first.vault, { ...fixture, id: ids[0] }), 0);
+    assert.deepEqual(await insertPublicBooking(first.db, first.vault, { ...fixture, id: ids[0] }), { id: ids[0] });
     saveSession(first.db, sessionKey(old), session);
     assert.equal(changeStatus(first.db, first.vault, sessionKey(old), ids[0], 'confirmed', 1, session, session.ip).version, 2);
   } finally { first.db.close(); }
   const second = await openDatabase(config.dataDir, old, { recipient: recipients[1] });
   try {
-    assert.equal(await insertPublicBooking(second.db, second.vault, { ...fixture, id: ids[1] }), 0);
+    assert.deepEqual(await insertPublicBooking(second.db, second.vault, { ...fixture, id: ids[1] }), { id: ids[1] });
     second.db.exec('BEGIN');
     try {
       second.db.exec('DELETE FROM booking_history');
@@ -166,7 +187,7 @@ test('recipient and master rotation preserve both generations, admin credentials
   await rotateDatabaseKey(config.dataDir, old, next, recipients[1]);
   await assert.rejects(openDatabase(config.dataDir, old, { recipient: recipients[1] }), /Ключ шифрования/);
   const file = await createBackup(config.dataDir, next, join(directory, 'backups'), recipients[1]);
-  const restored = await openDatabase(dirname(file), next, { recipient: recipients[1] });
+  const restored = await openDatabase(dirname(file), next, { recipient: recipients[1], server: true });
   try {
     const { db, vault } = restored;
     assert.equal(db.prepare('SELECT count(*) AS total FROM sessions').get().total, 0);
@@ -385,13 +406,18 @@ test('short and daily booking quotas persist and reject a new write atomically',
   const second = await openDatabase(config.dataDir, key);
   try {
     const request = { id: 'fe00000000000000', ...fixture };
-    assert.equal(await insertPublicBooking(second.db, second.vault, request, now + 1000), 599);
+    assert.deepEqual(await insertPublicBooking(second.db, second.vault, request, now + 1000), { retryAfter: 599 });
     assert.equal(second.db.prepare('SELECT count(*) AS total FROM bookings').get().total, 999);
-    assert.equal(await insertPublicBooking(second.db, second.vault, request, now + 600001), 0);
+    const retryRef = 'same-form-and-fields';
+    assert.deepEqual(await insertPublicBooking(second.db, second.vault, request, now + 600001, 'source', retryRef),
+      { id: request.id });
     const later = { ...request, id: 'fe00000000000001' };
-    assert.equal(await insertPublicBooking(second.db, second.vault, later, now + 600002), 82200);
+    assert.deepEqual(await insertPublicBooking(second.db, second.vault, later, now + 600002, 'source', retryRef),
+      { id: request.id });
+    assert.equal(second.db.prepare('SELECT count(*) AS total FROM booking_sources').get().total, 1);
+    assert.deepEqual(await insertPublicBooking(second.db, second.vault, later, now + 600002), { retryAfter: 82200 });
     assert.equal(second.db.prepare('SELECT count(*) AS total FROM bookings').get().total, 1000);
-    assert.equal(await insertPublicBooking(second.db, second.vault, later, now + 23 * 3600000), 0);
+    assert.deepEqual(await insertPublicBooking(second.db, second.vault, later, now + 23 * 3600000), { id: later.id });
   } finally {
     second.db.close();
   }

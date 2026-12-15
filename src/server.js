@@ -104,6 +104,19 @@ function requireEmptyBody(req) {
   }
 }
 
+function catalogCors(req, res) {
+  res.setHeader('Vary', 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers');
+  const origin = req.headersDistinct.origin;
+  if (origin?.length !== 1 || !config.catalogOrigins.has(origin[0])) return;
+  if (req.method === 'OPTIONS') {
+    const method = req.headersDistinct['access-control-request-method'];
+    if (method?.length !== 1 || !['GET', 'HEAD'].includes(method[0]) ||
+        req.headersDistinct['access-control-request-headers']) return;
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD');
+  } else if (!['GET', 'HEAD'].includes(req.method)) return;
+  res.setHeader('Access-Control-Allow-Origin', origin[0]);
+}
+
 async function readJson(req, res, allowedFields) {
   const type = req.headers['content-type'] ?? '';
   if (req.headersDistinct['content-type']?.length !== 1 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(type)
@@ -203,9 +216,10 @@ async function publicApi(req, res, path, ip) {
     const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent', 'website']));
     const id = randomBytes(8).toString('hex');
     const source = scopedRef(vault.trafficKey, 'booking-source', networkKey(ip));
-    const storageRetry = await insertPublicBooking(db, vault, { id, ...fields }, Date.now(), source);
-    enforceQuota(res, storageRetry, undefined, 'booking_capacity');
-    return json(res, 201, { id, status: 'new' });
+    const retryRef = scopedRef(vault.trafficKey, 'booking-retry', JSON.stringify([req.headers['x-csrf-token'], fields]));
+    const result = await insertPublicBooking(db, vault, { id, ...fields }, Date.now(), source, retryRef);
+    enforceQuota(res, result.retryAfter, undefined, 'booking_capacity');
+    return json(res, 201, { id: result.id, status: 'new' });
   }
   throw new RequestError(404, 'Ресурс не найден.');
 }
@@ -424,6 +438,7 @@ async function handle(req, res) {
     }
     if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
+    if (path === '/api/workshops' && config.catalogOrigins.size) catalogCors(req, res);
     if (allow && path !== rawPath) return res.writeHead(308, { Location: path + (index < 0 ? '' : target.slice(index)) }).end();
     if (allow && req.method === 'OPTIONS') return res.writeHead(204, { Allow: allow }).end();
     if (adminPath && api) return await adminApi(req, res, path, query, ip);
