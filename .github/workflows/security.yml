@@ -59,7 +59,7 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm audit signatures
-      - run: npm audit --omit=dev
+      - run: npm audit
       - run: npm test
       - name: Check coverage of database, cryptography and authentication
         if: runner.os == 'Linux'
@@ -120,6 +120,12 @@ jobs:
           check-latest: true
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install nginx for the disposable HTTPS proxy
+        run: |
+          if ! command -v nginx >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends nginx
+          fi
       - name: Run and verify the hardened service on the Linux runner
         shell: bash
         run: bash test/production-service.sh

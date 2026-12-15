@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { chmod, chown, cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -12,6 +13,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Secret, TOTP } from 'otpauth';
+import Ajv2020 from 'ajv/dist/2020.js';
+import { parse as parseYaml } from 'yaml';
+import { apiMethods } from '../src/api-routes.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
@@ -19,6 +23,47 @@ import { loadTls } from '../src/tls.js';
 import { loadRecipient } from '../src/contacts.js';
 import { adminLookup, scopedRef } from '../src/secrets.js';
 import { decryptContact, generateRecipient } from '../offline/contacts.js';
+
+const contract = parseYaml(readFileSync(new URL('../openapi.yaml', import.meta.url), 'utf8'));
+const ajv = new Ajv2020({ strictSchema: false, validateFormats: false });
+const responseValidators = new WeakMap();
+
+async function contractResponse(response, method, path, status) {
+  const label = `${method} ${path} → ${status}`;
+  assert.equal(response.status, status, label);
+  const operation = contract.paths[path]?.[method.toLowerCase()];
+  const declared = operation?.responses[status];
+  assert.ok(declared, `${label} is missing from OpenAPI`);
+
+  const name = declared.$ref?.match(/^#\/components\/responses\/([^/]+)$/)?.[1];
+  const definition = declared.$ref ? contract.components.responses[name] : declared;
+  assert.ok(definition, `${label} has an unresolved response reference`);
+  const schema = definition.content?.['application/json']?.schema;
+  if (!schema) {
+    assert.equal(status, 204, `${label} has no documented JSON schema`);
+    assert.equal(await response.text(), '', label);
+    return;
+  }
+  assert.match(response.headers.get('content-type'), /^application\/json(?:;|$)/, label);
+  let validate = responseValidators.get(schema);
+  if (!validate) {
+    validate = ajv.compile({ ...schema, components: contract.components });
+    responseValidators.set(schema, validate);
+  }
+  const value = await response.json();
+  assert.ok(validate(value), `${label}: ${ajv.errorsText(validate.errors)}`);
+  return value;
+}
+
+test('OpenAPI lists every HTTP API route and its primary methods', () => {
+  const httpMethods = ['get', 'post', 'put', 'patch', 'delete'];
+  assert.deepEqual(Object.keys(contract.paths).sort(), [...apiMethods.keys()].sort());
+  for (const [path, allow] of apiMethods) {
+    const documented = Object.keys(contract.paths[path]).filter(method => httpMethods.includes(method)).sort();
+    const implemented = allow.split(', ').filter(method => method !== 'HEAD').map(method => method.toLowerCase()).sort();
+    assert.deepEqual(documented, implemented, path);
+  }
+});
 
 async function availablePort() {
   const listener = net.createServer();
@@ -73,7 +118,7 @@ async function bookingFlow(t, offline) {
   const config = loadConfig(env);
   const key = getOtpKey(config);
   const { db: database, vault } = await openDatabase(config.dataDir, key);
-  const credentials = await provisionAdmin(database, key, 'test-admin', false);
+  const credentials = await provisionAdmin(database, key, 'test-admin', false, offline ? vault.trafficKey : null);
   if (offline) {
     const source = scopedRef(vault.trafficKey, 'booking-source', '127.0.0.1');
     const insert = database.prepare('INSERT INTO booking_sources (source, created_at) VALUES (?, ?)');
@@ -123,8 +168,8 @@ async function bookingFlow(t, offline) {
       assert.ok(page.includes(`<script type="module" src="/assets/app.js" integrity="${hash}"></script>`));
     }
     assert.equal((await request('/admin', { headers: { 'Sec-Fetch-Site': 'none' } })).status, 200);
-    const catalog = await request('/api/workshops');
-    assert.equal((await catalog.json()).workshops.length, 3);
+    const catalog = await contractResponse(await request('/api/workshops'), 'GET', '/api/workshops', 200);
+    assert.equal(catalog.workshops.length, 3);
     const head = await request('/api/workshops', { method: 'HEAD' });
     assert.equal(head.status, 200);
     assert.equal(await head.text(), '');
@@ -133,6 +178,12 @@ async function bookingFlow(t, offline) {
     assert.equal(externalCatalog.headers.get('access-control-allow-origin'), offline ? null : catalogOrigin);
     assert.equal(externalCatalog.headers.has('access-control-allow-credentials'), false);
     if (!offline) {
+      for (const [path, allow] of apiMethods) {
+        const address = path.replace('{id}', '0000000000000001');
+        const response = await request(address, { method: 'OPTIONS' });
+        assert.equal(response.status, 204, address);
+        assert.equal(response.headers.get('allow'), allow, address);
+      }
       assert.match(externalCatalog.headers.get('vary'), /\bOrigin\b/);
       const preflightHeaders = { Origin: catalogOrigin, 'Access-Control-Request-Method': 'HEAD' };
       const catalogPreflight = await request('/api/workshops', { method: 'OPTIONS', headers: preflightHeaders });
@@ -150,7 +201,7 @@ async function bookingFlow(t, offline) {
       ];
       for (const response of denied) assert.equal(response.headers.has('access-control-allow-origin'), false);
     }
-    assert.deepEqual(await (await request('/healthz')).json(), { status: 'ok' });
+    assert.deepEqual(await contractResponse(await request('/healthz'), 'GET', '/healthz', 200), { status: 'ok' });
     assert.match(await (await request('/.well-known/security.txt')).text(), /Contact: https:/);
     assert.equal((await request('/booking/?workshop=wheel', { redirect: 'manual' })).headers.get('location'), '/booking?workshop=wheel');
     const icon = await request('/favicon.ico');
@@ -182,7 +233,7 @@ async function bookingFlow(t, offline) {
 
     const booking = { workshop: 'wheel', name: 'Посетитель', email: "visitor.o'connor@example.invalid", guests: 2, comment: 'Суббота', consent: true };
     const anotherForm = await formHeaders('/booking');
-    assert.equal((await request('/api/bookings', write('POST', booking, {}))).status, 403);
+    await contractResponse(await request('/api/bookings', write('POST', booking, {})), 'POST', '/api/bookings', 403);
     assert.equal((await request('/api/bookings', write('POST', booking, { Cookie: bookingForm.Cookie }))).status, 403);
     assert.equal((await request('/api/bookings', write('POST', booking, { ...bookingForm, Cookie: anotherForm.Cookie }))).status, 403);
     const revisited = await request('/booking?workshop=unknown-class', { headers: { Cookie: bookingForm.Cookie } });
@@ -225,8 +276,7 @@ async function bookingFlow(t, offline) {
       request('/api/bookings', write('POST', booking)),
       ...(offline ? [request('/api/bookings', write('POST', booking))] : []),
     ]);
-    assert.equal(created.status, 201);
-    const { id, status } = await created.json();
+    const { id, status } = await contractResponse(created, 'POST', '/api/bookings', 201);
     assert.match(id, /^[a-f0-9]{16}$/);
     assert.equal(status, 'new');
     assert.equal((await request('/api/bookings')).status, 405);
@@ -256,16 +306,19 @@ async function bookingFlow(t, offline) {
     assert.match(tooMany.headers.get('retry-after'), /^[1-9][0-9]*$/);
 
     const otp = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) });
-    const code = otp.generate();
+    const code = offline ? credentials.recoveryCodes[0] : otp.generate();
     const login = { username: 'test-admin', password: credentials.password, code };
     assert.equal((await request('/api/admin/login', write('POST', login, {}))).status, 403);
     assert.equal((await request('/api/admin/login', write('POST', login, {
       ...loginForm, 'X-CSRF-Token': bookingForm['X-CSRF-Token'],
     }))).status, 403);
-    assert.equal((await request('/api/admin/login', write('POST', { ...login, remember: true }, loginForm))).status, 422);
-    assert.equal((await request('/api/admin/login', write('POST', { ...login, password: 'wrong-password' }, loginForm))).status, 401);
+    await contractResponse(await request('/api/admin/login', write('POST', { ...login, remember: true }, loginForm)),
+      'POST', '/api/admin/login', 422);
+    if (!offline) {
+      assert.equal((await request('/api/admin/login', write('POST', { ...login, password: 'wrong-password' }, loginForm))).status, 401);
+    }
     const loggedIn = await request('/api/admin/login', write('POST', login, loginForm));
-    assert.equal(loggedIn.status, 204);
+    await contractResponse(loggedIn, 'POST', '/api/admin/login', 204);
     const rawCookie = loggedIn.headers.get('set-cookie');
     assert.match(rawCookie, /HttpOnly; SameSite=Strict; Path=\//);
     assert.equal((await request('/api/admin/login', write('POST', login, loginForm))).status, 401);
@@ -276,7 +329,7 @@ async function bookingFlow(t, offline) {
     assert.equal(direct.includes(Buffer.from(credentials.otpSecret)), false);
     assert.equal(direct.includes(Buffer.from(login.username)), false);
     const session = await request('/api/admin/session', { headers: { Cookie } });
-    const { csrf, remainingMs, username } = await session.json();
+    const { csrf, remainingMs, username } = await contractResponse(session, 'GET', '/api/admin/session', 200);
     assert.equal(username, login.username);
     assert.ok(remainingMs > 0 && remainingMs <= 600000);
     assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
@@ -284,7 +337,7 @@ async function bookingFlow(t, offline) {
 
     const adminBookings = await request('/api/admin/bookings?status=new', { headers: { Cookie } });
     assert.equal(adminBookings.headers.get('cache-control'), 'no-store');
-    const page = await adminBookings.json();
+    const page = await contractResponse(adminBookings, 'GET', '/api/admin/bookings', 200);
     assert.ok(page.remainingMs > 0 && page.remainingMs <= 600000);
     assert.equal(page.counts.new, 1);
     assert.equal(page.contactMode, offline ? 'offline' : 'local');
@@ -298,7 +351,7 @@ async function bookingFlow(t, offline) {
     assert.equal((await request(reveal, write('POST', view, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
     const contact = await request(reveal, write('POST', view, antiCsrf));
     assert.equal(contact.headers.get('cache-control'), 'no-store');
-    const data = await contact.json();
+    const data = await contractResponse(contact, 'POST', '/api/admin/bookings/{id}/contact', 200);
     if (offline) assert.deepEqual(Object.keys(data), ['envelope']);
     const opened = offline ? await decryptContact(data.envelope, id, keys.privateKey, keys.passphrase) : data;
     assert.deepEqual(opened, { name: booking.name, email: booking.email, comment: booking.comment });
@@ -310,18 +363,41 @@ async function bookingFlow(t, offline) {
     assert.equal((await request(target, write('PATCH', update, { Cookie }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { Cookie, 'X-CSRF-Token': 'a'.repeat(43) }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
-    assert.equal((await request(target, write('PATCH', { ...update, guests: 4 }, antiCsrf))).status, 422);
+    await contractResponse(await request(target, write('PATCH', { ...update, guests: 4 }, antiCsrf)),
+      'PATCH', '/api/admin/bookings/{id}', 422);
     const changed = await request(target, write('PATCH', update, antiCsrf));
-    assert.deepEqual(await changed.json(), { id, status: 'confirmed', version: 2 });
+    assert.deepEqual(await contractResponse(changed, 'PATCH', '/api/admin/bookings/{id}', 200),
+      { id, status: 'confirmed', version: 2 });
     assert.equal((await request(reveal, write('POST', view, antiCsrf))).status, 409);
     assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 409);
     const confirmed = await request('/api/admin/bookings?status=confirmed', { headers: { Cookie } });
     assert.equal((await confirmed.json()).bookings[0].id, id);
-    assert.equal((await request('/api/admin/logout', write('POST', {}, antiCsrf))).status, 400);
-    assert.equal((await request('/api/admin/logout', write('POST', undefined, antiCsrf))).status, 204);
+    const passwordPath = '/api/admin/password';
+    const passwordFixture = 'fixture-password-must-not-appear-in-logs';
+    const invalidChange = { password: credentials.password, newPassword: passwordFixture, code, extra: true };
+    await contractResponse(await request(passwordPath, write('POST', invalidChange, antiCsrf)), 'POST', passwordPath, 422);
+    const endSession = offline ? '/api/admin/sessions/revoke' : '/api/admin/logout';
+    await contractResponse(await request(endSession, write('POST', {}, antiCsrf)), 'POST', endSession, 400);
+    await contractResponse(await request(endSession, write('POST', undefined, antiCsrf)), 'POST', endSession, 204);
+    assert.equal((await request(passwordPath, write('POST', invalidChange, antiCsrf))).status, 401);
     assert.equal((await request('/api/admin/bookings', { headers: { Cookie } })).status, 401);
     assert.equal((await request(target, write('PATCH', update, antiCsrf))).status, 401);
     assert.equal((await request(reveal, write('POST', { version: 2 }, antiCsrf))).status, 401);
+    if (offline) {
+      const relogin = await request('/api/admin/login',
+        write('POST', { ...login, code: credentials.recoveryCodes[1] }, loginForm));
+      await contractResponse(relogin, 'POST', '/api/admin/login', 204);
+      const freshCookie = relogin.headers.get('set-cookie').split(';')[0];
+      const freshSession = await request('/api/admin/session', { headers: { Cookie: freshCookie } });
+      const { csrf: freshCsrf } = await contractResponse(freshSession, 'GET', '/api/admin/session', 200);
+      const changedPassword = await request(passwordPath,
+        write('POST', { password: credentials.password, newPassword: passwordFixture, code: otp.generate() },
+          { Cookie: freshCookie, 'X-CSRF-Token': freshCsrf }));
+      await contractResponse(changedPassword, 'POST', passwordPath, 204);
+      assert.equal((await request('/api/admin/session', { headers: { Cookie: freshCookie } })).status, 401);
+      assert.equal(auditOutput.includes(freshCookie), false);
+      assert.equal(auditOutput.includes(freshCsrf), false);
+    }
     const auditEntries = auditOutput.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
     const statusChange = auditEntries.filter(entry => entry.event === 'admin_booking_status_changed');
     assert.equal(auditEntries.filter(entry => entry.event === 'admin_contact_released').length, 10);
@@ -330,7 +406,8 @@ async function bookingFlow(t, offline) {
     assert.equal(statusChange[0].actorRef, adminLookup(key, login.username));
     assert.equal(statusChange[0].bookingId, id);
     assert.equal(statusChange[0].status, 'confirmed');
-    for (const secret of [booking.email, login.username, credentials.password, credentials.otpSecret, Cookie, csrf]) {
+    for (const secret of [booking.email, login.username, credentials.password, credentials.otpSecret,
+      passwordFixture, Cookie, csrf, ...credentials.recoveryCodes]) {
       assert.equal(auditOutput.includes(secret), false);
     }
     assert.equal(diagnostics, '');
@@ -350,6 +427,79 @@ function locateOpenSsl() {
   const exe = resolve(git.stdout.trim(), '..', '..', '..', 'usr', 'bin', 'openssl.exe');
   return spawnSync(exe, ['version'], { windowsHide: true }).status === 0 ? exe : null;
 }
+
+test('a booking retry returns the saved ID after losing the response and restarting the server', { timeout: 60000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-retry-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
+  const origin = `http://127.0.0.1:${await availablePort()}`;
+  const data = join(directory, 'storage');
+  const env = { ...process.env, APP_MODE: 'local', APP_ORIGIN: origin, APP_DATA_DIR: data, ADMIN_IP: '',
+    CATALOG_CORS_ORIGINS: '', CONTACTS_PUBLIC_KEY_FILE: '', CONTACTS_PUBLIC_KEY_SHA256: '' };
+  let server;
+  const start = async () => {
+    server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
+    let diagnostics = '';
+    server.stderr.on('data', chunk => { diagnostics += chunk; });
+    await Promise.race([
+      once(server.stdout, 'data'),
+      once(server, 'exit').then(() => { throw new Error(diagnostics || 'Server stopped before listening'); }),
+    ]);
+  };
+  const stop = async signal => {
+    if (server?.exitCode !== null || server.signalCode !== null) return;
+    const exited = once(server, 'exit');
+    server.kill(signal);
+    await exited;
+  };
+  const storedIds = () => {
+    const db = new DatabaseSync(join(data, 'studio.sqlite'), { readOnly: true, defensive: true, allowExtension: false });
+    try { return db.prepare('SELECT id FROM bookings').all().map(row => row.id); }
+    finally { db.close(); }
+  };
+
+  let savedStatus;
+  const relay = http.createServer((incoming, outgoing) => {
+    const forward = http.request(origin + '/api/bookings', { method: incoming.method,
+      headers: { ...incoming.headers, host: new URL(origin).host } }, response => {
+      savedStatus = response.statusCode;
+      response.resume();
+      response.once('end', () => outgoing.destroy());
+      response.once('error', () => outgoing.destroy());
+    });
+    forward.once('error', () => outgoing.destroy());
+    incoming.pipe(forward);
+  });
+  relay.listen(0, '127.0.0.1');
+  try {
+    await once(relay, 'listening');
+    await start();
+    const form = await fetch(origin + '/booking');
+    const cookie = form.headers.get('set-cookie').split(';')[0];
+    const [, token] = (await form.text()).match(/name="csrf_token" value="([^"]+)"/);
+    const booking = { method: 'POST',
+      headers: { Cookie: cookie, 'X-CSRF-Token': token, Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workshop: 'wheel', name: 'Retry fixture', email: 'retry@example.invalid', guests: 1, consent: true }),
+    };
+    const age = Date.now() - Number(token.split('.')[0]);
+    await delay(Math.max(0, 1550 - age));
+    await assert.rejects(fetch(`http://127.0.0.1:${relay.address().port}/api/bookings`, booking));
+    assert.equal(savedStatus, 201);
+    await stop('SIGKILL');
+
+    const ids = storedIds();
+    assert.equal(ids.length, 1);
+    await start();
+    const retry = await contractResponse(await fetch(origin + '/api/bookings', booking), 'POST', '/api/bookings', 201);
+    assert.equal(retry.id, ids[0]);
+    assert.deepEqual(storedIds(), ids);
+  } finally {
+    await stop('SIGTERM');
+    const closed = once(relay, 'close');
+    relay.close();
+    relay.closeAllConnections();
+    await closed;
+  }
+});
 
 test('production HTTPS exposes public pages and closes admin routes without private transport', { timeout: 60000 }, async t => {
   const openssl = locateOpenSsl();

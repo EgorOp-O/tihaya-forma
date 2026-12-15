@@ -11,6 +11,7 @@ import { createBookingLimiter, createConnectionLimiter, createRateLimiter, netwo
 import { scopedRef, sessionKey } from './secrets.js';
 import { loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
+import { apiRouteMethods } from './api-routes.js';
 import { assets, appScript } from './assets.js';
 import * as views from './views.js';
 
@@ -349,16 +350,9 @@ const pages = new Map([
 ]);
 
 const utilities = new Set(['/healthz', '/robots.txt', '/.well-known/security.txt']);
-const methods = new Map([
-  ['/api/workshops', 'GET, HEAD'], ['/api/bookings', 'POST'], ['/api/admin/login', 'POST'],
-  ['/api/admin/session', 'GET, HEAD'], ['/api/admin/logout', 'POST'], ['/api/admin/bookings', 'GET, HEAD'],
-  ['/api/admin/password', 'POST'], ['/api/admin/sessions/revoke', 'POST'],
-]);
-
 function routeMethods(path) {
-  if (methods.has(path)) return methods.get(path);
-  if (/^\/api\/admin\/bookings\/[a-f0-9]{16}$/.test(path)) return 'PATCH';
-  if (/^\/api\/admin\/bookings\/[a-f0-9]{16}\/contact$/.test(path)) return 'POST';
+  const methods = apiRouteMethods(path);
+  if (methods) return methods;
   if (pages.has(path) || assets.has(path) || utilities.has(path) || path === '/admin' || path === '/booking') return 'GET, HEAD';
   return null;
 }

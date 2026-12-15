@@ -19,7 +19,7 @@ sudo install -d -m 0750 -o root -g tihaya-forma /etc/tihaya-forma /etc/tihaya-fo
 sudo install -d -m 0700 /etc/tihaya-forma/credentials
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -set_serial 1 \
-  -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' \
+  -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1,DNS:studio.example.net' \
   -keyout "$fixtures/privkey.pem" -out "$fixtures/original.pem" 2>/dev/null
 sudo install -m 0644 "$fixtures/original.pem" /etc/tihaya-forma/tls/fullchain.pem
 sudo systemd-creds encrypt --with-key=host --name=tls.key "$fixtures/privkey.pem" /etc/tihaya-forma/credentials/tls.key.cred
@@ -96,7 +96,7 @@ wait_for_event() {
   return 1
 }
 
-openssl req -x509 -new -days 1 -set_serial 2 -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' \
+openssl req -x509 -new -days 1 -set_serial 2 -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1,DNS:studio.example.net' \
   -key "$fixtures/privkey.pem" -out "$fixtures/renewed.pem" 2>/dev/null
 sudo install -m 0644 "$fixtures/renewed.pem" /etc/tihaya-forma/tls/fullchain.pem
 sudo systemctl reload tihaya-forma.service
@@ -130,4 +130,5 @@ test "$(proxied "${proxy_headers[@]}")" = 404
 test "$(proxied "${proxy_headers[@]}" --cert "$fixtures/proxy.pem" --key "$fixtures/proxy.key")" = 200
 test "$(proxied "${proxy_headers[@]}" --cert "$fixtures/other.pem" --key "$fixtures/other.key")" = 404
 test "$(proxied "${proxy_headers[@]}" -H 'X-Forwarded-For: 192.0.2.3' --cert "$fixtures/proxy.pem" --key "$fixtures/proxy.key")" = 404
+bash test/public-nginx.sh "$fixtures"
 printf 'Verified isolation, IP and mTLS, certificate reload, storage rotation and trusted proxy transport.\n'
