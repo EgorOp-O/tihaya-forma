@@ -1,6 +1,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { armor, Decrypter, Encrypter, generateHybridIdentity, identityToRecipient } from 'age-encryption';
 import { compactDecrypt } from 'jose';
-import { fingerprint } from '../src/contacts.js';
+import { ageArmorHeader, ageFingerprint, fingerprint } from '../src/contacts.js';
 
 export function generateRecipient() {
   const passphrase = randomBytes(32).toString('base64url');
@@ -12,10 +13,48 @@ export function generateRecipient() {
   return { publicKey, privateKey, passphrase, id: fingerprint(createPublicKey(publicKey)) };
 }
 
-export async function decryptContact(envelope, expectedId, pem, passphrase) {
-  if (!/^[a-f0-9]{16}$/.test(expectedId) || !pem.startsWith('-----BEGIN ENCRYPTED PRIVATE KEY-----')
-    || !/^[A-Za-z0-9_-]{43}$/.test(passphrase) || envelope.length > 12288) throw new Error('Проверьте входные данные.');
-  const key = createPrivateKey({ key: pem, passphrase });
+export async function generateHybridRecipient() {
+  const identity = await generateHybridIdentity();
+  const publicKey = await identityToRecipient(identity);
+  const passphrase = randomBytes(32).toString('base64url');
+  const encrypter = new Encrypter();
+  encrypter.setPassphrase(passphrase);
+  const privateKey = armor.encode(await encrypter.encrypt(identity + '\n'));
+  return { publicKey, privateKey, passphrase, id: ageFingerprint(publicKey) };
+}
+
+async function openHybridContact(envelope, expectedId, privateKey, passphrase) {
+  if (!privateKey.startsWith(ageArmorHeader)) throw new Error('Нужен защищённый ключ age.');
+  const keyFile = new Decrypter();
+  keyFile.addPassphrase(passphrase);
+  const secret = await keyFile.decrypt(armor.decode(privateKey));
+  const decrypter = new Decrypter();
+  try {
+    const identity = new TextDecoder('utf-8', { fatal: true }).decode(secret).trim();
+    if (!identity.startsWith('AGE-SECRET-KEY-PQ-1')) throw new Error('Нужен гибридный ключ age.');
+    decrypter.addIdentity(identity);
+  } finally {
+    secret.fill(0);
+  }
+  const plaintext = await decrypter.decrypt(armor.decode(envelope));
+  try {
+    const { id, name, email, comment } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+    if (id !== expectedId || ![name, email, comment].every(value => typeof value === 'string')) {
+      throw new Error('Файл не соответствует заявке или содержит некорректные данные.');
+    }
+    return { name, email, comment };
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+export async function decryptContact(envelope, expectedId, privateKey, passphrase) {
+  if (!/^[a-f0-9]{16}$/.test(expectedId) || !/^[A-Za-z0-9_-]{43}$/.test(passphrase) || envelope.length > 12288) {
+    throw new Error('Проверьте входные данные.');
+  }
+  if (envelope.startsWith(ageArmorHeader)) return openHybridContact(envelope, expectedId, privateKey, passphrase);
+  if (!privateKey.startsWith('-----BEGIN ENCRYPTED PRIVATE KEY-----')) throw new Error('Нужен защищённый ключ PEM.');
+  const key = createPrivateKey({ key: privateKey, passphrase });
   const { plaintext, protectedHeader: header } = await compactDecrypt(envelope, key, {
     keyManagementAlgorithms: ['RSA-OAEP-256'], contentEncryptionAlgorithms: ['A256GCM'],
   });

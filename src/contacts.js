@@ -1,5 +1,6 @@
 import { createHash, createHmac, createPublicKey, hkdfSync, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
+import { armor, Encrypter } from 'age-encryption';
 import { CompactEncrypt } from 'jose';
 import { assertPrivateLocation } from './config.js';
 import { bookingKey, seal, unseal } from './secrets.js';
@@ -8,17 +9,35 @@ export function fingerprint(publicKey) {
   return createHash('sha256').update(publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
 }
 
+export const ageArmorHeader = '-----BEGIN AGE ENCRYPTED FILE-----';
+
+export function ageFingerprint(recipient) {
+  return createHash('sha256').update(recipient).digest('hex');
+}
+
 export function loadRecipient(config) {
   const path = config.contactsPublicFile;
-  if (!path && !config.production) return null;
+  if (!path) {
+    if (config.production || config.contactsRequirePq) throw new Error('Укажите открытый ключ для заявок.');
+    return null;
+  }
   assertPrivateLocation(path);
   const info = lstatSync(path);
   if (!info.isFile() || info.size > 4096) throw new Error('Проверьте файл открытого ключа для заявок.');
-  const pem = readFileSync(path, 'ascii').trim();
-  if (!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----$/.test(pem)) {
-    throw new Error('Нужен только открытый ключ для заявок в формате SPKI PEM.');
+  const encoded = readFileSync(path, 'utf8').trim();
+  if (encoded.startsWith('age1pq1')) {
+    const id = ageFingerprint(encoded);
+    if (id !== config.contactsFingerprint) throw new Error('Проверьте отпечаток открытого ключа для заявок.');
+    const encrypter = new Encrypter();
+    try { encrypter.addRecipient(encoded); }
+    catch { throw new Error('Некорректный открытый ключ age для заявок.'); }
+    return { encrypter, id };
   }
-  const key = createPublicKey(pem);
+  if (config.contactsRequirePq) throw new Error('Для заявок требуется гибридный открытый ключ age1pq1.');
+  if (!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----$/.test(encoded)) {
+    throw new Error('Нужен открытый ключ age1pq1 или прежний открытый ключ SPKI PEM.');
+  }
+  const key = createPublicKey(encoded);
   const id = fingerprint(key);
   if (key.asymmetricKeyType !== 'rsa' || ![3072, 4096].includes(key.asymmetricKeyDetails.modulusLength)
     || key.asymmetricKeyDetails.publicExponent !== 65537n || id !== config.contactsFingerprint) {
@@ -52,8 +71,10 @@ export function contactContext(id, recipientId) {
 }
 
 export async function encryptForRecipient(recipient, { id, name, email, comment }) {
-  const plaintext = Buffer.from(JSON.stringify({ name, email, comment }));
+  const contacts = { name, email, comment };
+  const plaintext = Buffer.from(JSON.stringify(recipient.encrypter ? { id, ...contacts } : contacts));
   try {
+    if (recipient.encrypter) return armor.encode(await recipient.encrypter.encrypt(plaintext));
     return await new CompactEncrypt(plaintext)
       .setProtectedHeader({ alg: 'RSA-OAEP-256', enc: 'A256GCM', typ: 'forma-contact-v1', kid: recipient.id, booking: id })
       .encrypt(recipient.key);

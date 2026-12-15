@@ -20,9 +20,9 @@ import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
 import { loadTls } from '../src/tls.js';
-import { loadRecipient } from '../src/contacts.js';
+import { ageArmorHeader, loadRecipient } from '../src/contacts.js';
 import { adminLookup, scopedRef } from '../src/secrets.js';
-import { decryptContact, generateRecipient } from '../offline/contacts.js';
+import { decryptContact, generateHybridRecipient, generateRecipient } from '../offline/contacts.js';
 
 const contract = parseYaml(readFileSync(new URL('../openapi.yaml', import.meta.url), 'utf8'));
 const ajv = new Ajv2020({ strictSchema: false, validateFormats: false });
@@ -102,7 +102,7 @@ test('admin IP is an exact canonical address and production rejects unsafe confi
 });
 
 test('visitor booking to authenticated admin status change', { timeout: 60000 }, t => bookingFlow(t, false));
-test('offline contact access returns only a JWE and still allows status changes', { timeout: 60000 }, t => bookingFlow(t, true));
+test('offline contact access returns only a hybrid age file and still allows status changes', { timeout: 60000 }, t => bookingFlow(t, true));
 
 async function bookingFlow(t, offline) {
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-test-'));
@@ -111,9 +111,10 @@ async function bookingFlow(t, offline) {
   const catalogOrigin = 'https://catalog.example.com';
   const env = { ...process.env, APP_MODE: 'local', APP_ORIGIN: origin, APP_DATA_DIR: join(directory, 'storage'),
     ADMIN_IP: '', CATALOG_CORS_ORIGINS: offline ? '' : catalogOrigin };
-  const keys = offline ? generateRecipient() : null;
-  env.CONTACTS_PUBLIC_KEY_FILE = offline ? join(directory, 'contacts-public.pem') : '';
+  const keys = offline ? await generateHybridRecipient() : null;
+  env.CONTACTS_PUBLIC_KEY_FILE = offline ? join(directory, 'contacts-public.age.pub') : '';
   env.CONTACTS_PUBLIC_KEY_SHA256 = keys?.id ?? '';
+  env.CONTACTS_REQUIRE_PQ = offline ? '1' : '0';
   if (offline) await writeFile(env.CONTACTS_PUBLIC_KEY_FILE, keys.publicKey);
   const config = loadConfig(env);
   const key = getOtpKey(config);
@@ -352,7 +353,10 @@ async function bookingFlow(t, offline) {
     const contact = await request(reveal, write('POST', view, antiCsrf));
     assert.equal(contact.headers.get('cache-control'), 'no-store');
     const data = await contractResponse(contact, 'POST', '/api/admin/bookings/{id}/contact', 200);
-    if (offline) assert.deepEqual(Object.keys(data), ['envelope']);
+    if (offline) {
+      assert.deepEqual(Object.keys(data), ['envelope']);
+      assert.ok(data.envelope.startsWith(ageArmorHeader));
+    }
     const opened = offline ? await decryptContact(data.envelope, id, keys.privateKey, keys.passphrase) : data;
     assert.deepEqual(opened, { name: booking.name, email: booking.email, comment: booking.comment });
     for (let i = 1; i < 10; i++) assert.equal((await request(reveal, write('POST', view, antiCsrf))).status, 200);

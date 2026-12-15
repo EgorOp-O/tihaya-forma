@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { armor, Decrypter, generateHybridIdentity, identityToRecipient } from 'age-encryption';
 import { Secret, TOTP } from 'otpauth';
 import { changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
 import { activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
   openDatabase, privateDir, releaseContact, rotateDatabaseKey, saveSession, transaction } from '../src/db.js';
-import { loadRecipient, readContact } from '../src/contacts.js';
-import { decryptContact, generateRecipient } from '../offline/contacts.js';
+import { ageArmorHeader, ageFingerprint, loadRecipient, readContact } from '../src/contacts.js';
+import { decryptContact, generateHybridRecipient, generateRecipient } from '../offline/contacts.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from '../src/limits.js';
 import { adminLookup, bookingKey, passwordContext, passwordKey, seal, sessionKey, unseal } from '../src/secrets.js';
 import { verifyHistory } from '../src/history.js';
@@ -93,6 +96,63 @@ test('a verified backup restores encrypted bookings and history without carrying
   }
 });
 
+test('management commands encrypt complete exports and publish restorable backups without overwrites', async t => {
+  const directory = await temporaryDirectory(t);
+  const config = localConfig(directory);
+  const master = getOtpKey(config);
+  const { db, vault } = await openDatabase(config.dataDir, master);
+  const id = '1234567890abcdef';
+  const email = 'protected-export@example.invalid';
+  try {
+    insertBooking(db, vault, { id, workshop: 'wheel', guests: 1, name: 'Пробный', email, comment: '' });
+  } finally { db.close(); }
+
+  const identity = await generateHybridIdentity();
+  const recipient = await identityToRecipient(identity);
+  const publicFile = join(directory, 'archive.pub');
+  await writeFile(publicFile, recipient + '\n');
+  const fingerprint = ageFingerprint(recipient);
+  const archiveDir = join(directory, 'archives');
+  const exportPath = join(archiveDir, 'bookings.age');
+  const backupPath = join(archiveDir, 'backup.age');
+  const env = {
+    ...process.env, APP_MODE: 'local', APP_ORIGIN: 'http://127.0.0.1:3000', APP_DATA_DIR: config.dataDir,
+    ADMIN_IP: '', TRUST_PROXY: '', CONTACTS_PUBLIC_KEY_FILE: '', CONTACTS_PUBLIC_KEY_SHA256: '', CONTACTS_REQUIRE_PQ: '0',
+  };
+  const execute = promisify(execFile);
+  const manage = (...args) => execute(process.execPath, ['src/manage.js', ...args], { env, windowsHide: true });
+  await assert.rejects(manage('bookings:export', join(archiveDir, 'bookings.json'), publicFile, fingerprint));
+  await assert.rejects(manage('bookings:export', exportPath, publicFile, '0'.repeat(64)), /отпечаток/);
+  await manage('bookings:export', exportPath, publicFile, fingerprint);
+
+  const decrypter = new Decrypter();
+  decrypter.addIdentity(identity);
+  const encrypted = await readFile(exportPath);
+  assert.match(encrypted.subarray(0, 100).toString(), /^age-encryption\.org\/v1\n-> mlkem768x25519 /);
+  assert.equal(encrypted.includes(id), false);
+  const contents = JSON.parse(new TextDecoder().decode(await decrypter.decrypt(encrypted)));
+  assert.equal(contents.bookings[0].id, id);
+  assert.ok(contents.bookings[0].contact_ciphertext);
+  assert.equal(JSON.stringify(contents).includes(email), false);
+  const wrongKey = new Decrypter();
+  wrongKey.addIdentity(await generateHybridIdentity());
+  await assert.rejects(wrongKey.decrypt(encrypted));
+  await assert.rejects(decrypter.decrypt(encrypted.subarray(0, encrypted.length - 1)));
+  await assert.rejects(manage('bookings:export', exportPath, publicFile, fingerprint), /EEXIST/);
+  assert.deepEqual(await readFile(exportPath), encrypted);
+
+  await manage('backup:archive', backupPath, publicFile, fingerprint);
+  assert.deepEqual((await readdir(archiveDir)).sort(), ['backup.age', 'bookings.age']);
+  const restorePath = join(directory, 'restore');
+  privateDir(restorePath);
+  await writeFile(join(restorePath, 'studio.sqlite'), await decrypter.decrypt(await readFile(backupPath)), { mode: 0o600 });
+  const restored = await openDatabase(restorePath, master);
+  try {
+    const row = restored.db.prepare('SELECT * FROM bookings WHERE id = ?').get(id);
+    assert.equal(readContact(restored.vault, row).email, email);
+  } finally { restored.db.close(); }
+});
+
 test('an offline recipient protects earlier and new contacts, including after backup and restore', async t => {
   const directory = await temporaryDirectory(t);
   const { dataDir } = localConfig(directory);
@@ -143,16 +203,25 @@ test('an offline recipient protects earlier and new contacts, including after ba
   } finally { restored.db.close(); }
 });
 
-test('recipient and master rotation preserve both generations, admin credentials and the verified backup', async t => {
+test('switching RSA contacts to hybrid age preserves both generations through master rotation and restore', async t => {
   const directory = await temporaryDirectory(t);
   const config = localConfig(directory);
   const old = getOtpKey(config);
-  const pairs = [generateRecipient(), generateRecipient()];
+  const pairs = [generateRecipient(), await generateHybridRecipient()];
   const recipients = [];
   for (const [i, pair] of pairs.entries()) {
     const path = join(directory, 'recipient-' + i);
     await writeFile(path, pair.publicKey);
-    recipients.push(loadRecipient({ contactsPublicFile: path, contactsFingerprint: pair.id }));
+    const keyConfig = { contactsPublicFile: path, contactsFingerprint: pair.id };
+    if (i === 0) assert.throws(() => loadRecipient({ ...keyConfig, contactsRequirePq: true }), /гибридный/);
+    if (i === 1) {
+      const invalid = pair.publicKey.slice(0, -1) + (pair.publicKey.endsWith('q') ? 'p' : 'q');
+      await writeFile(path, invalid);
+      assert.throws(() => loadRecipient({ ...keyConfig, contactsFingerprint: ageFingerprint(invalid) }), /Некорректный/);
+      await writeFile(path, pair.publicKey + '\n');
+      assert.throws(() => loadRecipient({ ...keyConfig, contactsFingerprint: '0'.repeat(64) }), /отпечаток/);
+    }
+    recipients.push(loadRecipient({ ...keyConfig, contactsRequirePq: i === 1 }));
   }
   const ids = ['0000000000000021', '0000000000000022'];
   const fixture = { workshop: 'wheel', guests: 1, name: 'Пробный', email: 'rotation@example.invalid', comment: '' };
@@ -193,9 +262,17 @@ test('recipient and master rotation preserve both generations, admin credentials
     assert.equal(db.prepare('SELECT count(*) AS total FROM sessions').get().total, 0);
     for (const [i, id] of ids.entries()) {
       const { envelope } = readContact(vault, db.prepare('SELECT * FROM bookings WHERE id = ?').get(id));
+      assert.equal(envelope.startsWith(ageArmorHeader), i === 1);
+      assert.equal(envelope.includes(fixture.email), false);
       assert.equal((await decryptContact(envelope, id, pairs[i].privateKey, pairs[i].passphrase)).email, fixture.email);
       const wrong = pairs[1 - i];
       await assert.rejects(decryptContact(envelope, id, wrong.privateKey, wrong.passphrase));
+      if (i === 1) {
+        await assert.rejects(decryptContact(envelope, ids[0], pairs[i].privateKey, pairs[i].passphrase), /не соответствует/);
+        const altered = armor.decode(envelope);
+        altered[altered.length - 1] ^= 1;
+        await assert.rejects(decryptContact(armor.encode(altered), id, pairs[i].privateKey, pairs[i].passphrase));
+      }
     }
     verifyHistory(db, vault.key);
     const recovery = { username, password: credentials.password, code: credentials.recoveryCodes[0] };

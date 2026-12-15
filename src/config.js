@@ -115,7 +115,8 @@ export function loadConfig(env = process.env) {
   }
   const contactsPublicFile = env.CONTACTS_PUBLIC_KEY_FILE || null;
   const contactsFingerprint = env.CONTACTS_PUBLIC_KEY_SHA256?.toLowerCase();
-  if (production || contactsPublicFile || contactsFingerprint) {
+  const contactsRequirePq = bounded(env, 'CONTACTS_REQUIRE_PQ', 0, 0, 1) === 1;
+  if (production || contactsRequirePq || contactsPublicFile || contactsFingerprint) {
     if (!contactsPublicFile || !isAbsolute(contactsPublicFile) || !/^[a-f0-9]{64}$/.test(contactsFingerprint ?? '')) {
       throw new Error('Для защиты контактов укажите абсолютный CONTACTS_PUBLIC_KEY_FILE и CONTACTS_PUBLIC_KEY_SHA256.');
     }
@@ -150,7 +151,7 @@ export function loadConfig(env = process.env) {
     port: bounded(env, 'APP_PORT', Number(origin.port || (production ? 443 : 80)), 1, 65535),
     peerConnections: bounded(env, 'PEER_CONNECTIONS', 64, 8, 512),
     maxConnections: bounded(env, 'MAX_CONNECTIONS', 512, 64, 2048),
-    tlsCert: env.TLS_CERT_FILE, tlsKey, protectedCredentials, contactsPublicFile, contactsFingerprint,
+    tlsCert: env.TLS_CERT_FILE, tlsKey, protectedCredentials, contactsPublicFile, contactsFingerprint, contactsRequirePq,
     otpKeyFile: production ? otpKeyFile : null,
     otpKey: production && !protectedCredentials && env.OTP_ENCRYPTION_KEY ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
     cookieName: production ? '__Host-forma_session' : 'forma_session' });

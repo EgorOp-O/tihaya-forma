@@ -1,10 +1,10 @@
-import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { assertPrivateLocation } from '../src/config.js';
 import { privateDir, privateFile } from '../src/db.js';
-import { decryptContact, generateRecipient } from './contacts.js';
+import { decryptContact, generateHybridRecipient } from './contacts.js';
 
 async function promptPassphrase() {
   const output = new Writable({ write(_chunk, _encoding, done) { done(); } });
@@ -32,27 +32,34 @@ try {
     throw new Error('Нужны интерактивный терминал и абсолютный путь к каталогу ключей.');
   }
   assertPrivateLocation(directory);
-  const privatePath = join(directory, 'contacts-private.pem');
   if (action === 'keys') {
     privateDir(directory);
-    const credentials = generateRecipient();
-    const publicPath = join(directory, 'contacts-public.pem');
+    const credentials = await generateHybridRecipient();
+    const privatePath = join(directory, 'contacts-private.age');
+    const publicPath = join(directory, 'contacts-public.age.pub');
     writeFileSync(privatePath, credentials.privateKey, { flag: 'wx', mode: 0o600 });
-    privateFile(privatePath);
-    writeFileSync(publicPath, credentials.publicKey, { flag: 'wx', mode: 0o600 });
-    console.log('На сервер передайте только contacts-public.pem и отпечаток');
+    try {
+      privateFile(privatePath);
+      writeFileSync(publicPath, credentials.publicKey + '\n', { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      unlinkSync(privatePath);
+      throw error;
+    }
+    console.log('На сервер передайте только contacts-public.age.pub и отпечаток.');
     console.log('CONTACTS_PUBLIC_KEY_SHA256=' + credentials.id);
-    console.log('Сохраните этот код отдельно от contacts-private.pem. Он показывается один раз.');
+    console.log('Сохраните этот код отдельно от contacts-private.age. Он показывается один раз.');
     console.log(credentials.passphrase);
   } else if (action === 'open' && file) {
-    const id = /^contact-([a-f0-9]{16})(?: \(\d+\))?\.jwe$/.exec(basename(file))?.[1];
-    if (!id) throw new Error('Укажите скачанный файл contact-<номер>.jwe.');
+    const match = /^contact-([a-f0-9]{16})(?: \(\d+\))?\.(age|jwe)$/.exec(basename(file));
+    if (!match) throw new Error('Укажите скачанный файл contact-<номер>.age или contact-<номер>.jwe.');
+    const [, id, format] = match;
+    const privatePath = join(directory, format === 'age' ? 'contacts-private.age' : 'contacts-private.pem');
     privateFile(privatePath);
     const envelope = readBounded(file).trim();
-    const pem = readBounded(privatePath);
+    const privateKey = readBounded(privatePath);
     const code = await promptPassphrase();
     try {
-      const contact = await decryptContact(envelope, id, pem, code);
+      const contact = await decryptContact(envelope, id, privateKey, code);
       const safe = value => value.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, ' ');
       console.log('Заявка № ' + id.toUpperCase());
       console.log('Имя — ' + safe(contact.name));

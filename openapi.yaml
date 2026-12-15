@@ -204,7 +204,7 @@ paths:
       description: >-
         Нужны действующая сессия, Origin, X-CSRF-Token и текущая версия заявки.
         При превышении лимита сервер возвращает 429 с Retry-After.
-        В production выдаётся только JWE для локальной расшифровки.
+        В production выдаётся зашифрованный файл для локальной расшифровки.
       security: [{localSession: []}, {productionSession: [], adminCertificate: []}]
       parameters:
         - name: id
@@ -235,7 +235,7 @@ paths:
                     additionalProperties: false
                     required: [envelope]
                     properties:
-                      envelope: {type: string, description: JWE Compact с RSA-OAEP-256 и A256GCM}
+                      envelope: {type: string, description: Гибридный age в текстовом формате или JWE Compact для прежних заявок}
                   - type: object
                     description: local
                     additionalProperties: false

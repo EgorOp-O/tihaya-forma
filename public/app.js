@@ -193,9 +193,11 @@ function initDashboard(root) {
         if (closed || current !== revision || document.hidden || !contact.isConnected) return;
         if (offline) {
           if (!data.envelope) throw new Error('Не удалось получить зашифрованные контакты.');
+          const age = data.envelope.startsWith('-----BEGIN AGE ENCRYPTED FILE-----');
           const link = element('a');
-          link.href = URL.createObjectURL(new Blob([data.envelope], { type: 'application/jose' }));
-          link.download = `contact-${record.id}.jwe`;
+          const type = age ? 'application/octet-stream' : 'application/jose';
+          link.href = URL.createObjectURL(new Blob([data.envelope], { type }));
+          link.download = `contact-${record.id}.${age ? 'age' : 'jwe'}`;
           link.click();
           setTimeout(() => URL.revokeObjectURL(link.href), 5000);
           return;

@@ -37,10 +37,12 @@ for client in allowed other proxy; do
     -out "$fixtures/$client.pem" 2>/dev/null
 done
 sudo install -m 0644 "$fixtures/admin-ca.pem" /etc/tihaya-forma/tls/admin-ca.pem
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$fixtures/contacts-private.pem" 2>/dev/null
-openssl pkey -in "$fixtures/contacts-private.pem" -pubout -out "$fixtures/contacts-public.pem"
-sudo install -m 0644 "$fixtures/contacts-public.pem" /etc/tihaya-forma/contacts-public.pem
-recipient="$(openssl pkey -in "$fixtures/contacts-private.pem" -pubout -outform DER | sha256sum | cut -d' ' -f1)"
+node --input-type=module -e '
+  import { generateHybridIdentity, identityToRecipient } from "age-encryption";
+  process.stdout.write(await identityToRecipient(await generateHybridIdentity()));
+' > "$fixtures/contacts-public.age.pub"
+sudo install -m 0644 "$fixtures/contacts-public.age.pub" /etc/tihaya-forma/contacts-public.age.pub
+recipient="$(sha256sum "$fixtures/contacts-public.age.pub" | cut -d' ' -f1)"
 fingerprint="$(openssl x509 -in "$fixtures/allowed.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
 sudo ip address add 192.0.2.2/32 dev lo
 sed -e 's|^APP_ORIGIN=.*|APP_ORIGIN=https://127.0.0.1:8443|' \

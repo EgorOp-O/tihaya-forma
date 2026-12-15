@@ -1,12 +1,14 @@
-import { existsSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { Readable } from 'node:stream';
+import { archiveRecipient, writeArchive, writeBackupArchive } from './archives.js';
 import { createStorageKey, getOtpKey, provisionAdmin, rotateStorageKey, usernameFormat } from './auth.js';
-import { assertPrivateLocation, loadConfig, requireUnprivileged } from './config.js';
+import { loadConfig, requireUnprivileged } from './config.js';
 import { encryptForRecipient, loadRecipient } from './contacts.js';
-import { createBackup, exportBookings, holdStorageLease, insertBooking, openDatabase, privateDir, purgeBookings, transaction } from './db.js';
+import { createBackup, exportBookings, holdStorageLease, insertBooking, openDatabase, purgeBookings, transaction } from './db.js';
 
-const [action, argument, value] = process.argv.slice(2);
+const [action, argument, value, fingerprint] = process.argv.slice(2);
 let db;
 let lease;
 try {
@@ -20,12 +22,18 @@ try {
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
     await rotateStorageKey(config, loadRecipient(config));
     console.log('Ключ базы обновлён. Активные сессии отозваны.');
+  } else if (action === 'backup:archive') {
+    const recipient = archiveRecipient(argument, value, fingerprint);
+    if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
+    await writeBackupArchive(config.dataDir, getOtpKey(config), argument, recipient, loadRecipient(config));
+    console.log('Зашифрованная резервная копия готова.');
   } else if (action === 'backup:create') {
     if (!argument) throw new Error('Использование: npm run backup:create -- <абсолютный путь к каталогу копий>.');
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
     const path = await createBackup(config.dataDir, getOtpKey(config), argument, loadRecipient(config));
     console.log(`Резервная копия готова: ${path}`);
   } else if (action === 'bookings:purge' || action === 'bookings:export') {
+    const recipient = action === 'bookings:export' ? archiveRecipient(argument, value, fingerprint) : null;
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
     const storage = await openDatabase(config.dataDir, getOtpKey(config), { recipient: loadRecipient(config) });
     db = storage.db;
@@ -36,11 +44,13 @@ try {
       const removed = purgeBookings(db, storage.vault, Date.now() - Number(value) * 86400000);
       console.log(JSON.stringify({ event: 'bookings_purged', removed }));
     } else {
-      if (!argument || !isAbsolute(argument)) throw new Error('Укажите абсолютный путь к новому файлу экспорта.');
-      assertPrivateLocation(argument);
-      privateDir(dirname(argument));
-      writeFileSync(argument, JSON.stringify(exportBookings(db, storage.vault)) + '\n', { flag: 'wx', mode: 0o600 });
-      console.log('Экспорт заявок готов. Контактные данные оставлены в зашифрованном виде.');
+      const payload = Buffer.from(JSON.stringify(exportBookings(db, storage.vault)) + '\n');
+      try {
+        await writeArchive(argument, recipient, Readable.from([payload]));
+      } finally {
+        payload.fill(0);
+      }
+      console.log('Зашифрованный экспорт заявок готов.');
     }
   } else if (action === 'seed') {
     if (config.production) throw new Error('Демонстрационные заявки доступны в локальном режиме.');

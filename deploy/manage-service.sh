@@ -5,7 +5,7 @@ credentials=/etc/tihaya-forma/credentials
 next_credentials=()
 case "${1:-}" in
   admin:create|admin:reset) output=--pty ;;
-  backup:create|bookings:purge|bookings:export) output=--pipe ;;
+  backup:create|backup:archive|bookings:purge|bookings:export) output=--pipe ;;
   key:rotate)
     output=--pipe
     state="$(systemctl show -p ActiveState --value tihaya-forma.service)"
@@ -19,7 +19,7 @@ case "${1:-}" in
     fi
     next_credentials=(--property="LoadCredentialEncrypted=storage.next:$credentials/storage.next.cred")
     ;;
-  *) printf 'Use admin:create, admin:reset, backup:create, bookings:purge, bookings:export, or key:rotate.\n' >&2
+  *) printf 'Use admin:create, admin:reset, backup:create, backup:archive, bookings:purge, bookings:export, or key:rotate.\n' >&2
      exit 2 ;;
 esac
 
