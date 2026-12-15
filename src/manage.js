@@ -7,6 +7,7 @@ import { createStorageKey, getOtpKey, provisionAdmin, rotateStorageKey, username
 import { loadConfig, requireUnprivileged } from './config.js';
 import { encryptForRecipient, loadRecipient } from './contacts.js';
 import { createBackup, exportBookings, holdStorageLease, insertBooking, openDatabase, purgeBookings, transaction } from './db.js';
+import { withOperatorTerminal } from './operator-terminal.js';
 
 const [action, argument, value, fingerprint] = process.argv.slice(2);
 let db;
@@ -70,23 +71,24 @@ try {
     transaction(db, () => prepared.forEach(booking => insertBooking(db, storage.vault, booking)));
     console.log('Каталог и три демонстрационные заявки готовы.');
   } else if (['admin:create', 'admin:reset'].includes(action)) {
-    if (!process.stdout.isTTY && config.production) throw new Error('Откройте доверенный интерактивный терминал.');
-    let username = argument;
-    if (username === undefined && process.stdin.isTTY) {
-      const input = createInterface({ input: process.stdin, output: process.stdout });
-      try { username = await input.question('Логин администратора: '); }
-      finally { input.close(); }
-    }
-    if (!usernameFormat.test(username ?? '')) throw new Error('Логин должен содержать от 3 до 32 строчных латинских букв, цифр, _ или -.');
-    const key = getOtpKey(config);
-    const storage = await openDatabase(config.dataDir, key, { recipient: loadRecipient(config) });
-    db = storage.db;
-    const reset = action === 'admin:reset';
-    const credentials = await provisionAdmin(db, key, username, reset, storage.vault.trafficKey);
-    if (reset) console.error(JSON.stringify({ event: 'admin_reset', at: new Date().toISOString() }));
-    console.log(`Логин: ${username}\nПароль: ${credentials.password}\nКлюч TOTP (Base32): ${credentials.otpSecret}`);
-    console.log('В приложении-аутентификаторе добавьте ключ вручную: 6 цифр, SHA‑1, интервал 30 секунд.');
-    console.log('Одноразовые коды восстановления\n' + credentials.recoveryCodes.join('\n'));
+    await withOperatorTerminal(async display => {
+      let username = argument;
+      if (username === undefined) {
+        const input = createInterface({ input: process.stdin, output: process.stdout });
+        try { username = await input.question('Логин администратора: '); }
+        finally { input.close(); }
+      }
+      if (!usernameFormat.test(username ?? '')) throw new Error('Логин должен содержать от 3 до 32 строчных латинских букв, цифр, _ или -.');
+      const key = getOtpKey(config);
+      const storage = await openDatabase(config.dataDir, key, { recipient: loadRecipient(config) });
+      db = storage.db;
+      const reset = action === 'admin:reset';
+      const credentials = await provisionAdmin(db, key, username, reset, storage.vault.trafficKey);
+      if (reset) console.error(JSON.stringify({ event: 'admin_reset', at: new Date().toISOString() }));
+      await display(`Логин: ${username}\nПароль: ${credentials.password}\nКлюч TOTP (Base32): ${credentials.otpSecret}\n`
+        + 'В приложении-аутентификаторе добавьте ключ вручную: 6 цифр, SHA‑1, интервал 30 секунд.\n'
+        + 'Одноразовые коды восстановления\n' + credentials.recoveryCodes.join('\n') + '\n');
+    });
   } else {
     throw new Error('Использование: npm run admin:create -- supervisor (логин: 3–32 строчных латинских символа, цифры, _ или -).');
   }

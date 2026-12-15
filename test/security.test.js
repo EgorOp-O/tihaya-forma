@@ -29,6 +29,20 @@ function localConfig(directory) {
   return loadConfig({ APP_MODE: 'local', APP_DATA_DIR: join(directory, 'storage') });
 }
 
+test('administrator setup refuses redirected output before creating credentials', async t => {
+  const directory = await temporaryDirectory(t);
+  const dataDir = join(directory, 'storage');
+  const env = {
+    ...process.env, APP_MODE: 'local', APP_ORIGIN: 'http://127.0.0.1:3000', APP_DATA_DIR: dataDir,
+    ADMIN_IP: '', TRUST_PROXY: '', CONTACTS_PUBLIC_KEY_FILE: '', CONTACTS_PUBLIC_KEY_SHA256: '', CONTACTS_REQUIRE_PQ: '0',
+  };
+  await assert.rejects(promisify(execFile)(process.execPath, ['src/manage.js', 'admin:create', 'test-admin'], { env }), error => {
+    assert.equal(error.stdout, '');
+    assert.match(error.stderr, /интерактивный терминал/);
+    return true;
+  });
+});
+
 test('the HTTP database connection allows application queries and rejects maintenance operations', async t => {
   const config = localConfig(await temporaryDirectory(t));
   const key = getOtpKey(config);

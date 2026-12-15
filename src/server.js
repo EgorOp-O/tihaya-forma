@@ -433,7 +433,12 @@ async function handle(req, res) {
     if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
     if (path === '/api/workshops' && config.catalogOrigins.size) catalogCors(req, res);
-    if (allow && path !== rawPath) return res.writeHead(308, { Location: path + (index < 0 ? '' : target.slice(index)) }).end();
+    if (allow && path !== rawPath) {
+      const location = new URL(config.origin);
+      location.pathname = path;
+      location.search = index < 0 ? '' : target.slice(index);
+      return res.writeHead(308, { Location: location.href }).end();
+    }
     if (allow && req.method === 'OPTIONS') return res.writeHead(204, { Allow: allow }).end();
     if (adminPath && api) return await adminApi(req, res, path, query, ip);
     if (api) return await publicApi(req, res, path, ip);

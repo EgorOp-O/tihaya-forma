@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { assertPrivateLocation } from '../src/config.js';
 import { privateDir, privateFile } from '../src/db.js';
+import { withOperatorTerminal } from '../src/operator-terminal.js';
 import { decryptContact, generateHybridRecipient } from './contacts.js';
 
 async function promptPassphrase() {
@@ -33,22 +34,24 @@ try {
   }
   assertPrivateLocation(directory);
   if (action === 'keys') {
-    privateDir(directory);
-    const credentials = await generateHybridRecipient();
-    const privatePath = join(directory, 'contacts-private.age');
-    const publicPath = join(directory, 'contacts-public.age.pub');
-    writeFileSync(privatePath, credentials.privateKey, { flag: 'wx', mode: 0o600 });
-    try {
-      privateFile(privatePath);
-      writeFileSync(publicPath, credentials.publicKey + '\n', { flag: 'wx', mode: 0o600 });
-    } catch (error) {
-      unlinkSync(privatePath);
-      throw error;
-    }
-    console.log('На сервер передайте только contacts-public.age.pub и отпечаток.');
-    console.log('CONTACTS_PUBLIC_KEY_SHA256=' + credentials.id);
-    console.log('Сохраните этот код отдельно от contacts-private.age. Он показывается один раз.');
-    console.log(credentials.passphrase);
+    await withOperatorTerminal(async display => {
+      privateDir(directory);
+      const credentials = await generateHybridRecipient();
+      const privatePath = join(directory, 'contacts-private.age');
+      const publicPath = join(directory, 'contacts-public.age.pub');
+      writeFileSync(privatePath, credentials.privateKey, { flag: 'wx', mode: 0o600 });
+      try {
+        privateFile(privatePath);
+        writeFileSync(publicPath, credentials.publicKey + '\n', { flag: 'wx', mode: 0o600 });
+      } catch (error) {
+        unlinkSync(privatePath);
+        throw error;
+      }
+      console.log('На сервер передайте только contacts-public.age.pub и отпечаток.');
+      console.log('CONTACTS_PUBLIC_KEY_SHA256=' + credentials.id);
+      console.log('Сохраните этот код отдельно от contacts-private.age. Он показывается один раз.');
+      await display(credentials.passphrase + '\n');
+    });
   } else if (action === 'open' && file) {
     const match = /^contact-([a-f0-9]{16})(?: \(\d+\))?\.(age|jwe)$/.exec(basename(file));
     if (!match) throw new Error('Укажите скачанный файл contact-<номер>.age или contact-<номер>.jwe.');
@@ -61,10 +64,11 @@ try {
     try {
       const contact = await decryptContact(envelope, id, privateKey, code);
       const safe = value => value.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, ' ');
-      console.log('Заявка № ' + id.toUpperCase());
-      console.log('Имя — ' + safe(contact.name));
-      console.log('Почта — ' + safe(contact.email));
-      console.log('Пожелания — ' + safe(contact.comment));
+      await withOperatorTerminal(display => display(
+        'Заявка № ' + id.toUpperCase() + '\n'
+        + 'Имя — ' + safe(contact.name) + '\n'
+        + 'Почта — ' + safe(contact.email) + '\n'
+        + 'Пожелания — ' + safe(contact.comment) + '\n'));
     } catch {
       throw new Error('Не удалось открыть заявку. Проверьте ключ, код, имя и целостность файла.');
     }

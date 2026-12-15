@@ -204,7 +204,7 @@ async function bookingFlow(t, offline) {
     }
     assert.deepEqual(await contractResponse(await request('/healthz'), 'GET', '/healthz', 200), { status: 'ok' });
     assert.match(await (await request('/.well-known/security.txt')).text(), /Contact: https:/);
-    assert.equal((await request('/booking/?workshop=wheel', { redirect: 'manual' })).headers.get('location'), '/booking?workshop=wheel');
+    assert.equal((await request('/booking/?workshop=wheel', { redirect: 'manual' })).headers.get('location'), origin + '/booking?workshop=wheel');
     const icon = await request('/favicon.ico');
     assert.equal(icon.status, 200);
     assert.equal((await request('/favicon.ico', { headers: { 'If-None-Match': icon.headers.get('etag') } })).status, 304);
