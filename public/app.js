@@ -95,7 +95,32 @@ function initDashboard(root) {
   let closed = false;
   const channel = 'BroadcastChannel' in window ? new BroadcastChannel('forma-admin') : null;
 
+  const dialog = document.getElementById('action-dialog');
+  const confirmation = dialog.querySelector('input');
+  let pendingAction = false;
+
+  async function askForCode(description) {
+    if (pendingAction || closed || document.hidden) return;
+    const current = revision;
+    pendingAction = true;
+    try {
+      dialog.returnValue = '';
+      document.getElementById('action-description').textContent = description;
+      dialog.showModal();
+      await new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+      if (dialog.returnValue === 'approve' && !closed && current === revision && !document.hidden) {
+        return confirmation.value;
+      }
+    } finally {
+      confirmation.value = '';
+      pendingAction = false;
+    }
+  }
+
   function clearPanel() {
+    if (dialog.open) dialog.close('cancel');
+    confirmation.value = '';
+    document.getElementById('password-form').reset();
     revision++;
     clearTimeout(sessionTimer);
     for (const timer of contactTimers) clearTimeout(timer);
@@ -187,8 +212,10 @@ function initDashboard(root) {
       button.disabled = true;
       feedback.hidden = true;
       try {
+        const code = await askForCode(`Получить контакты заявки № ${record.id.toUpperCase()} · ${record.workshop}`);
+        if (!code) return;
         const data = await request(`/api/admin/bookings/${record.id}/contact`, {
-          method: 'POST', csrf, body: { version: record.version },
+          method: 'POST', csrf, body: { version: record.version, code },
         });
         if (closed || current !== revision || document.hidden || !contact.isConnected) return;
         if (offline) {
@@ -212,6 +239,10 @@ function initDashboard(root) {
         timer = setTimeout(conceal, 60000);
         contactTimers.add(timer);
       } catch (error) {
+        if (error.status === 403) {
+          show(feedback, error.message, true);
+          return;
+        }
         if (error.status === 409) await load().catch(report);
         report(error);
       } finally {
@@ -245,11 +276,18 @@ function initDashboard(root) {
       select.disabled = true;
       feedback.hidden = true;
       try {
+        const status = select.value;
+        const code = await askForCode(`Заявка № ${record.id.toUpperCase()} · ${record.workshop}. Новый статус «${statuses[status]}».`);
+        if (!code) return;
         await request(`/api/admin/bookings/${record.id}`, { method: 'PATCH', csrf,
-          body: { status: select.value, version: record.version } });
+          body: { status, version: record.version, code } });
         await load();
         if (!closed && !document.hidden) show(feedback, `Статус заявки ${record.id.toUpperCase()} обновлён.`);
       } catch (error) {
+        if (error.status === 403) {
+          show(feedback, error.message, true);
+          return;
+        }
         if (error.status === 409) await load().catch(report);
         report(error);
       } finally {

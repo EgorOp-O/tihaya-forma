@@ -23,7 +23,7 @@ export async function generateHybridRecipient() {
   return { publicKey, privateKey, passphrase, id: ageFingerprint(publicKey) };
 }
 
-async function openHybridContact(envelope, expectedId, privateKey, passphrase) {
+async function openHybridContact(envelope, expectedId, privateKey, passphrase, legacyKey) {
   if (!privateKey.startsWith(ageArmorHeader)) throw new Error('Нужен защищённый ключ age.');
   const keyFile = new Decrypter();
   keyFile.addPassphrase(passphrase);
@@ -38,7 +38,12 @@ async function openHybridContact(envelope, expectedId, privateKey, passphrase) {
   }
   const plaintext = await decrypter.decrypt(armor.decode(envelope));
   try {
-    const { id, name, email, comment } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+    const { id, name, email, comment, legacyJwe } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+    if (id === expectedId && typeof legacyJwe === 'string') {
+      if (!legacyKey || legacyJwe.startsWith(ageArmorHeader)) throw new Error('Нужен исходный ключ JWE.');
+      const previous = await legacyKey();
+      return decryptContact(legacyJwe, id, previous.privateKey, previous.passphrase);
+    }
     if (id !== expectedId || ![name, email, comment].every(value => typeof value === 'string')) {
       throw new Error('Файл не соответствует заявке или содержит некорректные данные.');
     }
@@ -48,11 +53,11 @@ async function openHybridContact(envelope, expectedId, privateKey, passphrase) {
   }
 }
 
-export async function decryptContact(envelope, expectedId, privateKey, passphrase) {
+export async function decryptContact(envelope, expectedId, privateKey, passphrase, legacyKey) {
   if (!/^[a-f0-9]{16}$/.test(expectedId) || !/^[A-Za-z0-9_-]{43}$/.test(passphrase) || envelope.length > 12288) {
     throw new Error('Проверьте входные данные.');
   }
-  if (envelope.startsWith(ageArmorHeader)) return openHybridContact(envelope, expectedId, privateKey, passphrase);
+  if (envelope.startsWith(ageArmorHeader)) return openHybridContact(envelope, expectedId, privateKey, passphrase, legacyKey);
   if (!privateKey.startsWith('-----BEGIN ENCRYPTED PRIVATE KEY-----')) throw new Error('Нужен защищённый ключ PEM.');
   const key = createPrivateKey({ key: privateKey, passphrase });
   const { plaintext, protectedHeader: header } = await compactDecrypt(envelope, key, {

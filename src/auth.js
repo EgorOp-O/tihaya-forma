@@ -232,10 +232,55 @@ function consumeSecondFactor(db, key, ref, admin, code, timestamp, recovery) {
     .run(step, ref, step, admin.password_ciphertext).changes === 1;
 }
 
-export async function login(db, otpKey, sessionKey, ip, { username, password, code }, trafficKey = null) {
+// Called inside the same SQLite transaction as the protected operation.
+export function confirmAdminAction(db, key, session, code, now = Date.now()) {
+  if (!db.isTransaction) throw new Error('Для подтверждения нужна транзакция.');
+  const ref = session.username;
+  const budget = db.prepare("SELECT attempts, window_end FROM login_budgets WHERE scope = 'confirmation' AND subject = ?")
+    .get(ref);
+  const recent = budget && budget.window_end > now;
+  const attempts = recent ? budget.attempts : 0;
+  const end = recent ? budget.window_end : now + loginWindow;
+  if (attempts >= 5) return { error: 429, retryAfter: Math.ceil((end - now) / 1000) };
+  const admin = db.prepare('SELECT password_ciphertext, otp_ciphertext FROM admins WHERE username = ?').get(ref);
+  if (!admin || typeof code !== 'string' || !otpFormat.test(code)
+      || !consumeSecondFactor(db, key, ref, admin, code, now, null)) {
+    db.prepare(`INSERT OR REPLACE INTO login_budgets (scope, subject, attempts, window_end, next_at)
+      VALUES ('confirmation', ?, ?, ?, 0)`).run(ref, attempts + 1, end);
+    if (attempts + 1 >= 5) {
+      db.prepare('DELETE FROM sessions WHERE username = ?').run(ref);
+      return { error: 401 };
+    }
+    return { error: 403 };
+  }
+  if (budget) db.prepare("DELETE FROM login_budgets WHERE scope = 'confirmation' AND subject = ?").run(ref);
+  return null;
+}
+
+// Pin one enrollment outside SQLite. Stable across storage-key rotation and password changes.
+export function enrollmentApproval(username, secret, certificate) {
+  if (!usernameFormat.test(username) || !/^[A-Z2-7]{32}$/.test(secret) || !/^[A-F0-9]{64}$/i.test(certificate)) {
+    throw new Error('Проверьте параметры подтверждения администратора.');
+  }
+  return scopedRef(Buffer.from(secret, 'ascii'), 'approved-admin-v1', username + ':' + certificate.toUpperCase());
+}
+
+export function existingApproval(db, key, username, certificate) {
+  const ref = adminLookup(key, username);
+  const admin = db.prepare('SELECT otp_ciphertext FROM admins WHERE username = ?').get(ref);
+  if (!admin) throw new Error('Администратор не найден.');
+  return enrollmentApproval(username, unseal(admin.otp_ciphertext, ref, key), certificate);
+}
+
+export async function login(db, otpKey, sessionKey, ip, { username, password, code }, trafficKey = null, approval = null) {
   const ref = adminLookup(otpKey, username);
   const admin = db.prepare('SELECT password_salt, password_ciphertext, otp_ciphertext FROM admins WHERE username = ?').get(ref);
   if (!(await passwordMatches(otpKey, ref, admin, password))) return null;
+  if (approval) {
+    if (!approval.pin) return null;
+    const expected = enrollmentApproval(username, unseal(admin.otp_ciphertext, ref, otpKey), approval.certificate);
+    if (!timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(approval.pin, 'hex'))) return null;
+  }
   const recovery = trafficKey && recoveryFormat.test(code) ? { trafficKey, username } : null;
   if (!recovery && !otpFormat.test(code)) return null;
   const timestamp = Date.now();

@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
 import { homedir, platform } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -101,8 +101,10 @@ export function loadConfig(env = process.env) {
   if (env.APP_DATA_DIR && !isAbsolute(env.APP_DATA_DIR)) {
     throw new Error('APP_DATA_DIR должен быть абсолютным путём.');
   }
-  const dataDir = resolve(env.APP_DATA_DIR || join(root, 'TihayaForma', mode));
+  const base = resolve(env.APP_DATA_DIR || join(root, 'TihayaForma', mode));
+  const dataDir = env.APP_STORAGE_SLOT === undefined ? base : privateSlot(base, env.APP_STORAGE_SLOT);
   assertPrivateLocation(dataDir);
+  if (env.APP_LUKS_UUID !== undefined) requireEncryptedVolume(dataDir, env.APP_LUKS_UUID);
   const adminCa = production ? env.ADMIN_TLS_CA_FILE : null;
   const adminCertFingerprint = production ? env.ADMIN_TLS_CERT_SHA256?.toUpperCase() : null;
   if (production) {
@@ -110,6 +112,12 @@ export function loadConfig(env = process.env) {
       throw new Error('Для клиентского TLS админки нужны абсолютный ADMIN_TLS_CA_FILE и ADMIN_TLS_CERT_SHA256 (64 hex-символа).');
     }
     assertPrivateLocation(adminCa);
+  }
+  const adminApproval = production ? Object.freeze({
+    certificate: adminCertFingerprint, pin: env.ADMIN_ENROLLMENT_PIN || null,
+  }) : null;
+  if (adminApproval?.pin && !/^[a-f0-9]{64}$/i.test(adminApproval.pin)) {
+    throw new Error('Проверьте ADMIN_ENROLLMENT_PIN.');
   }
   const contactsPublicFile = env.CONTACTS_PUBLIC_KEY_FILE || null;
   const contactsFingerprint = env.CONTACTS_PUBLIC_KEY_SHA256?.toLowerCase();
@@ -159,7 +167,7 @@ export function loadConfig(env = process.env) {
   if (production && (!isAbsolute(adminTlsCert ?? '') || !isAbsolute(adminTlsKey ?? ''))) {
     throw new Error('Укажите абсолютные пути TLS для закрытого входа.');
   }
-  return Object.freeze({ production, origin, adminOrigin, adminPort, adminIp, adminAddressAllowed, trustedProxy, adminCa, adminCertFingerprint, bind, dataDir,
+  return Object.freeze({ production, origin, adminOrigin, adminPort, adminIp, adminApproval, adminAddressAllowed, trustedProxy, adminCa, adminCertFingerprint, bind, dataDir,
     securityContact, hstsPreload: env.HSTS_PRELOAD === '1', catalogOrigins,
     port, adminTlsCert, adminTlsKey,
     peerConnections: bounded(env, 'PEER_CONNECTIONS', 64, 8, 512),
@@ -168,4 +176,43 @@ export function loadConfig(env = process.env) {
     otpKeyFile: production ? otpKeyFile : null,
     otpKey: production && !protectedCredentials && env.OTP_ENCRYPTION_KEY ? Buffer.from(env.OTP_ENCRYPTION_KEY, 'hex') : null,
     cookieName: production ? '__Host-forma_session' : 'forma_session' });
+}
+
+// Direct filesystem on a cryptsetup LUKS2 mapping. No fallback to the host filesystem.
+export function verifyVolumeId(uuid, mapping) {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(uuid)
+      || !mapping.startsWith('CRYPT-LUKS2-' + uuid.replaceAll('-', '').toLowerCase() + '-')) {
+    throw new Error('Проверьте идентификатор зашифрованного тома LUKS2.');
+  }
+}
+
+function requireEncryptedVolume(directory, uuid) {
+  try {
+    if (platform() !== 'linux' || realpathSync(directory) !== directory) throw new Error();
+    const { dev } = statSync(directory, { bigint: true });
+    // Linux dev_t encoding (gnu_dev_major / gnu_dev_minor).
+    const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+    const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+    const mapping = readFileSync(`/sys/dev/block/${major}:${minor}/dm/uuid`, 'utf8').trim();
+    verifyVolumeId(uuid, mapping);
+    const db = statSync(join(directory, 'studio.sqlite'), { bigint: true });
+    if (db.dev !== dev || !db.isFile() || !db.size) throw new Error();
+  } catch {
+    throw new Error('Ожидаемая база на томе LUKS2 недоступна. Запуск остановлен.');
+  }
+}
+
+// A slot is selected outside the repository. Never initialize an empty replacement.
+function privateSlot(base, slot) {
+  if (!/^[a-f0-9]{64}$/.test(slot)) throw new Error('Проверьте APP_STORAGE_SLOT.');
+  const directory = join(base, slot.slice(0, 32), slot.slice(32));
+  try {
+    const file = join(directory, 'studio.sqlite');
+    if (realpathSync(file) !== file) throw new Error();
+    const info = statSync(file);
+    if (!info.isFile() || !info.size || info.nlink !== 1) throw new Error();
+    return directory;
+  } catch {
+    throw new Error('Закрытое хранилище недоступно. Запуск остановлен.');
+  }
 }

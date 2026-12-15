@@ -96,6 +96,16 @@ export function admin(session, csrf) {
     <label>Код из приложения или код восстановления<input name="code" autocapitalize="none" autocomplete="one-time-code" pattern="(?:[0-9]{6}|(?:[A-Za-z0-9_]|-){27})" maxlength="27" required></label>
     <button class="button" type="submit">Войти ${arrow}</button><p class="feedback" id="login-feedback" role="status" hidden></p><noscript><p>Для входа включите JavaScript.</p></noscript></form></section>`, true);
   return layout('Заявки', '/admin', `<section id="dashboard" class="wrap page dashboard" data-csrf="${escape(session.csrf)}">
+    <dialog id="action-dialog" aria-labelledby="action-title" aria-describedby="action-description">
+      <form class="form-panel" method="dialog" autocomplete="off">
+        <h2 id="action-title">Подтвердите действие</h2>
+        <p id="action-description"></p>
+        <label>Новый код из приложения<input name="confirmation" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus required></label>
+        <p>Если вы уже использовали текущий код, дождитесь следующего. Резервный код подходит только для входа.</p>
+        <div><button class="button" type="submit" value="approve">Подтвердить</button>
+        <button class="button secondary" type="submit" value="cancel" formnovalidate>Отмена</button></div>
+      </form>
+    </dialog>
     <div class="dashboard-heading">${heading('Администрирование', 'Заявки', 'Просматривайте записи на мастер-классы и обновляйте их статус.')}<button id="logout" class="button secondary" type="button">Выйти</button></div>
     <dl id="counts" class="counts"><div><dt>Новые</dt><dd id="count-new">—</dd></div><div><dt>Подтверждённые</dt><dd id="count-confirmed">—</dd></div><div><dt>Отклонённые</dt><dd id="count-declined">—</dd></div></dl>
     <div class="admin-controls"><label>Статус заявки<select id="status-filter"><option value="">Все статусы</option><option value="new">Новые</option><option value="confirmed">Подтверждённые</option><option value="declined">Отклонённые</option></select></label></div>

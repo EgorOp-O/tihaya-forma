@@ -17,7 +17,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import { parse as parseYaml } from 'yaml';
 import { apiMethods } from '../src/api-routes.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
-import { cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
+import { existingApproval, cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
 import { loadTls } from '../src/tls.js';
 import { ageArmorHeader, loadRecipient } from '../src/contacts.js';
@@ -53,6 +53,15 @@ async function contractResponse(response, method, path, status) {
   const value = await response.json();
   assert.ok(validate(value), `${label}: ${ajv.errorsText(validate.errors)}`);
   return value;
+}
+
+// Three consecutive, distinct TOTP steps for the disposable test account.
+// Avoid starting the sequence close to a time-step boundary on busy CI hosts.
+async function actionCodes(otp) {
+  const remaining = 30000 - Date.now() % 30000;
+  if (remaining < 7000) await delay(remaining + 50);
+  const now = Date.now();
+  return [-1, 0, 1].map(offset => otp.generate({ timestamp: now + offset * 30000 }));
 }
 
 test('OpenAPI lists every HTTP API route and its primary methods', () => {
@@ -125,6 +134,9 @@ async function bookingFlow(t, offline) {
     const insert = database.prepare('INSERT INTO booking_sources (source, created_at) VALUES (?, ?)');
     for (let i = 0; i < 119; i++) insert.run(source, Date.now() - 12 * 3600000);
   }
+  // One remaining read in the rolling budget. Each successful read uses a fresh code.
+  const priorRead = database.prepare('INSERT INTO contact_reads (accessed_at) VALUES (?)');
+  for (let i = 0; i < 9; i++) priorRead.run(Date.now());
   database.close();
 
   const server = spawn(process.execPath, ['src/server.js'], { env, windowsHide: true });
@@ -307,7 +319,8 @@ async function bookingFlow(t, offline) {
     assert.match(tooMany.headers.get('retry-after'), /^[1-9][0-9]*$/);
 
     const otp = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) });
-    const code = offline ? credentials.recoveryCodes[0] : otp.generate();
+    const [firstCode, secondCode, thirdCode] = await actionCodes(otp);
+    const code = offline ? credentials.recoveryCodes[0] : firstCode;
     const login = { username: 'test-admin', password: credentials.password, code };
     assert.equal((await request('/api/admin/login', write('POST', login, {}))).status, 403);
     assert.equal((await request('/api/admin/login', write('POST', login, {
@@ -346,7 +359,8 @@ async function bookingFlow(t, offline) {
 
     const target = `/api/admin/bookings/${id}`;
     const reveal = target + '/contact';
-    const view = { version: 1 };
+    const view = { version: 1, code: offline ? firstCode : secondCode };
+    assert.equal((await request(reveal, write('POST', { version: 1 }, antiCsrf))).status, 422);
     assert.equal((await request(reveal, write('POST', view, {}))).status, 401);
     assert.equal((await request(reveal, write('POST', view, { Cookie }))).status, 403);
     assert.equal((await request(reveal, write('POST', view, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
@@ -359,11 +373,11 @@ async function bookingFlow(t, offline) {
     }
     const opened = offline ? await decryptContact(data.envelope, id, keys.privateKey, keys.passphrase) : data;
     assert.deepEqual(opened, { name: booking.name, email: booking.email, comment: booking.comment });
-    for (let i = 1; i < 10; i++) assert.equal((await request(reveal, write('POST', view, antiCsrf))).status, 200);
     const limited = await request(reveal, write('POST', view, antiCsrf));
     assert.equal(limited.status, 429);
     assert.ok(Number(limited.headers.get('retry-after')) > 0);
-    const update = { status: 'confirmed', version: page.bookings[0].version };
+    const update = { status: 'confirmed', version: page.bookings[0].version, code: offline ? secondCode : thirdCode };
+    assert.equal((await request(target, write('PATCH', { ...update, code: view.code }, antiCsrf))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { Cookie }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { Cookie, 'X-CSRF-Token': 'a'.repeat(43) }))).status, 403);
     assert.equal((await request(target, write('PATCH', update, { ...antiCsrf, Origin: 'https://example.com' }))).status, 403);
@@ -395,7 +409,7 @@ async function bookingFlow(t, offline) {
       const freshSession = await request('/api/admin/session', { headers: { Cookie: freshCookie } });
       const { csrf: freshCsrf } = await contractResponse(freshSession, 'GET', '/api/admin/session', 200);
       const changedPassword = await request(passwordPath,
-        write('POST', { password: credentials.password, newPassword: passwordFixture, code: otp.generate() },
+        write('POST', { password: credentials.password, newPassword: passwordFixture, code: thirdCode },
           { Cookie: freshCookie, 'X-CSRF-Token': freshCsrf }));
       await contractResponse(changedPassword, 'POST', passwordPath, 204);
       assert.equal((await request('/api/admin/session', { headers: { Cookie: freshCookie } })).status, 401);
@@ -404,7 +418,7 @@ async function bookingFlow(t, offline) {
     }
     const auditEntries = auditOutput.split(/\r?\n/).filter(line => line.startsWith('{')).map(line => JSON.parse(line));
     const statusChange = auditEntries.filter(entry => entry.event === 'admin_booking_status_changed');
-    assert.equal(auditEntries.filter(entry => entry.event === 'admin_contact_released').length, 10);
+    assert.equal(auditEntries.filter(entry => entry.event === 'admin_contact_released').length, 1);
     if (offline) assert.equal(auditOutput.includes(data.envelope), false);
     assert.equal(statusChange.length, 1);
     assert.equal(statusChange[0].actorRef, adminLookup(key, login.username));
@@ -551,6 +565,7 @@ test('production HTTPS exposes public pages and closes admin routes without priv
   let admin;
   try {
     admin = await provisionAdmin(fixtureDb, getOtpKey(config), username, false, vault.trafficKey);
+    env.ADMIN_ENROLLMENT_PIN = existingApproval(fixtureDb, getOtpKey(config), username, fingerprint);
   } finally {
     fixtureDb.close();
   }
@@ -630,8 +645,9 @@ test('production HTTPS exposes public pages and closes admin routes without priv
     assert.equal(loginPage.status, 200);
     assert.equal((await request('/api/admin/bookings', client)).status, 401);
     const otp = new TOTP({ secret: Secret.fromBase32(admin.otpSecret) });
+    const [loginCode, viewCode, changeCode] = await actionCodes(otp);
     const loggedIn = await request('/api/admin/login', { ...client, headers: formHeaders(loginPage, adminOrigin),
-      method: 'POST', body: { username, password: admin.password, code: otp.generate() } });
+      method: 'POST', body: { username, password: admin.password, code: loginCode } });
     assert.equal(loggedIn.status, 204);
     const sessionCookie = loggedIn.headers['set-cookie'][0].split(';')[0];
     const session = await request('/api/admin/session', { ...client, headers: { Cookie: sessionCookie } });
@@ -656,13 +672,13 @@ test('production HTTPS exposes public pages and closes admin routes without priv
     assert.equal(item.id, id);
     const path = `/api/admin/bookings/${id}`;
     const details = await request(path + '/contact', { ...client, headers: sessionHeaders, method: 'POST',
-      body: { version: item.version } });
+      body: { version: item.version, code: viewCode } });
     assert.equal(details.status, 200);
     const contact = JSON.parse(details.body);
     assert.deepEqual(Object.keys(contact), ['envelope']);
     assert.deepEqual(await decryptContact(contact.envelope, id, recipient.privateKey, recipient.passphrase),
       { name: submission.body.name, email: submission.body.email, comment: '' });
-    const update = { method: 'PATCH', body: { status: 'confirmed', version: item.version } };
+    const update = { method: 'PATCH', body: { status: 'confirmed', version: item.version, code: changeCode } };
     assert.equal((await request(path, { ...client, ...update, headers: { Origin: adminOrigin, Cookie: sessionCookie } })).status, 403);
     const updated = await request(path, { ...client, ...update, headers: sessionHeaders });
     assert.equal(updated.status, 200);

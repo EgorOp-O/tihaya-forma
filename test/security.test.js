@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { armor, Decrypter, generateHybridIdentity, identityToRecipient } from 'age-encryption';
 import { Secret, TOTP } from 'otpauth';
-import { changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
-import { loadConfig } from '../src/config.js';
-import { activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
+import { confirmAdminAction, existingApproval, enrollmentApproval, changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
+import { loadConfig, verifyVolumeId } from '../src/config.js';
+import { upgradeLegacyContacts, openVisitorStore, activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
   openDatabase, privateDir, releaseContact, rotateDatabaseKey, saveSession, transaction } from '../src/db.js';
 import { ageArmorHeader, ageFingerprint, loadRecipient, readContact } from '../src/contacts.js';
 import { decryptContact, generateHybridRecipient, generateRecipient } from '../offline/contacts.js';
@@ -614,4 +614,98 @@ test('migration preserves bookings, history and login while removing plaintext c
   await assert.rejects(openDatabase(config.dataDir, randomBytes(32)), /Ключ шифрования не соответствует базе/);
   const bytes = await readFile(path);
   for (const value of [...Object.values(contacts), username]) assert.equal(bytes.includes(Buffer.from(value)), false);
+});
+
+test('legacy contacts gain a hybrid layer once and survive archive restoration', async t => {
+  const directory = await temporaryDirectory(t);
+  const config = localConfig(directory);
+  const master = getOtpKey(config);
+  const previous = generateRecipient();
+  const next = await generateHybridRecipient();
+  async function recipient(pair) {
+    const path = join(directory, pair.id);
+    await writeFile(path, pair.publicKey);
+    return loadRecipient({ contactsPublicFile: path, contactsFingerprint: pair.id });
+  }
+  const initial = await openDatabase(config.dataDir, master, { recipient: await recipient(previous) });
+  const contact = { name: "О'Брайен", email: 'example@example.invalid', comment: 'Керамика' };
+  const id = 'a000000000000001';
+  try {
+    const store = openVisitorStore(config.dataDir, initial.vault);
+    try {
+      assert.deepEqual(Object.keys(store).sort(), ['book', 'close', 'hasWorkshop', 'workshops']);
+      assert.ok(store.hasWorkshop('wheel'));
+      assert.deepEqual(await store.book({ id, workshop: 'wheel', guests: 1, ...contact }, 'visitor', 'retry'), { id });
+    } finally { store.close(); }
+  } finally { initial.db.close(); }
+  const hybrid = await recipient(next);
+  const migrated = await openDatabase(config.dataDir, master, { recipient: hybrid });
+  try {
+    assert.equal(await upgradeLegacyContacts(migrated.db, migrated.vault), 1);
+    assert.equal(await upgradeLegacyContacts(migrated.db, migrated.vault), 0);
+  } finally { migrated.db.close(); }
+  const snapshot = await createBackup(config.dataDir, master, join(directory, 'copies'), hybrid);
+  const restored = await openDatabase(dirname(snapshot), master, { recipient: hybrid });
+  try {
+    const row = restored.db.prepare('SELECT * FROM bookings WHERE id = ?').get(id);
+    assert.equal(row.recipient_id, next.id);
+    const { envelope } = readContact(restored.vault, row);
+    assert.ok(envelope.startsWith(ageArmorHeader));
+    assert.deepEqual(await decryptContact(envelope, id, next.privateKey, next.passphrase, async () => previous), contact);
+  } finally { restored.db.close(); }
+});
+
+test('encrypted storage requires the configured LUKS2 volume and an existing database', async t => {
+  const directory = await temporaryDirectory(t);
+  const uuid = '11111111-2222-3333-4444-555555555555';
+  const suffix = uuid.replaceAll('-', '') + '-storage';
+  verifyVolumeId(uuid, 'CRYPT-LUKS2-' + suffix);
+  assert.throws(() => verifyVolumeId(uuid, 'CRYPT-LUKS1-' + suffix), /LUKS2/);
+  assert.throws(() => verifyVolumeId(uuid, 'CRYPT-LUKS2-0' + suffix), /LUKS2/);
+  assert.throws(() => loadConfig({ APP_DATA_DIR: directory, APP_LUKS_UUID: uuid }), /LUKS2/);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test('a configured private slot selects only a previously initialized store', async t => {
+  const root = await temporaryDirectory(t);
+  const slot = randomBytes(32).toString('hex');
+  const env = { APP_DATA_DIR: root, APP_STORAGE_SLOT: slot };
+  assert.throws(() => loadConfig(env), /хранилище/);
+  assert.deepEqual(await readdir(root), []);
+  const path = join(root, slot.slice(0, 32), slot.slice(32));
+  const storage = await openDatabase(path, randomBytes(32));
+  storage.db.close();
+  assert.equal(loadConfig(env).dataDir, path);
+});
+
+test('operator approval follows certificate and enrollment, confirmations commit with the operation', async t => {
+  const config = localConfig(await temporaryDirectory(t));
+  const master = randomBytes(32);
+  const { db, vault } = await openDatabase(config.dataDir, master);
+  try {
+    const username = 'operator-test';
+    const certificate = 'AB'.repeat(32);
+    const credentials = await provisionAdmin(db, master, username, false, vault.trafficKey);
+    const pin = existingApproval(db, master, username, certificate);
+    assert.equal(pin, enrollmentApproval(username, credentials.otpSecret, certificate));
+    assert.notEqual(pin, existingApproval(db, master, username, 'CD'.repeat(32)));
+    const ref = adminLookup(master, username);
+    const session = { username: ref, hash: randomBytes(32).toString('hex'), ip: '192.0.2.1', expiresAt: Date.now() + 1800000 };
+    saveSession(db, sessionKey(master), session);
+    const now = Date.now();
+    const code = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) }).generate({ timestamp: now });
+    const check = () => confirmAdminAction(db, master, session, code, now);
+    assert.throws(() => transaction(db, () => {
+      assert.equal(check(), null);
+      throw new Error('transaction cancelled');
+    }), /cancelled/);
+    assert.equal(transaction(db, check), null);
+    assert.deepEqual(transaction(db, check), { error: 403 });
+    db.prepare("UPDATE login_budgets SET attempts = 4 WHERE scope = 'confirmation' AND subject = ?").run(ref);
+    assert.deepEqual(transaction(db, check), { error: 401 });
+    assert.equal(activeSession(db, sessionKey(master), session.hash, session.ip), null);
+    assert.equal(transaction(db, check).error, 429);
+    await provisionAdmin(db, master, username, true, vault.trafficKey);
+    assert.notEqual(existingApproval(db, master, username, certificate), pin);
+  } finally { db.close(); }
 });

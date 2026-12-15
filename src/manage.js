@@ -3,10 +3,10 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Readable } from 'node:stream';
 import { archiveRecipient, writeArchive, writeBackupArchive } from './archives.js';
-import { createStorageKey, getOtpKey, provisionAdmin, rotateStorageKey, usernameFormat } from './auth.js';
+import { existingApproval, createStorageKey, getOtpKey, provisionAdmin, rotateStorageKey, usernameFormat } from './auth.js';
 import { loadConfig, requireUnprivileged } from './config.js';
 import { encryptForRecipient, loadRecipient } from './contacts.js';
-import { createBackup, exportBookings, holdStorageLease, insertBooking, openDatabase, purgeBookings, transaction } from './db.js';
+import { upgradeLegacyContacts, createBackup, exportBookings, holdStorageLease, insertBooking, openDatabase, purgeBookings, transaction } from './db.js';
 import { withOperatorTerminal } from './operator-terminal.js';
 
 const [action, argument, value, fingerprint] = process.argv.slice(2);
@@ -15,7 +15,7 @@ let lease;
 try {
   const config = loadConfig();
   requireUnprivileged(config);
-  if (action !== 'key:create') lease = holdStorageLease(config.dataDir, action === 'key:rotate');
+  if (action !== 'key:create') lease = holdStorageLease(config.dataDir, ['key:rotate', 'contacts:upgrade'].includes(action));
   if (action === 'key:create') {
     createStorageKey(config);
     console.log('Ключ сохранён в OTP_ENCRYPTION_KEY_FILE. Сделайте отдельную защищённую резервную копию.');
@@ -23,6 +23,13 @@ try {
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
     await rotateStorageKey(config, loadRecipient(config));
     console.log('Ключ базы обновлён. Активные сессии отозваны.');
+  } else if (action === 'contacts:upgrade') {
+    if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
+    const recipient = loadRecipient({ ...config, contactsRequirePq: true });
+    const storage = await openDatabase(config.dataDir, getOtpKey(config), { recipient });
+    db = storage.db;
+    const changed = await upgradeLegacyContacts(db, storage.vault);
+    console.log(JSON.stringify({ event: 'contacts_upgraded', changed }));
   } else if (action === 'backup:archive') {
     const recipient = archiveRecipient(argument, value, fingerprint);
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
@@ -70,7 +77,7 @@ try {
     }));
     transaction(db, () => prepared.forEach(booking => insertBooking(db, storage.vault, booking)));
     console.log('Каталог и три демонстрационные заявки готовы.');
-  } else if (['admin:create', 'admin:reset'].includes(action)) {
+  } else if (['admin:create', 'admin:reset', 'admin:approval'].includes(action)) {
     await withOperatorTerminal(async display => {
       let username = argument;
       if (username === undefined) {
@@ -79,9 +86,17 @@ try {
         finally { input.close(); }
       }
       if (!usernameFormat.test(username ?? '')) throw new Error('Логин должен содержать от 3 до 32 строчных латинских букв, цифр, _ или -.');
+      if (action === 'admin:approval' && (!config.production || !existsSync(join(config.dataDir, 'studio.sqlite')))) {
+        throw new Error('Нужна существующая база в режиме production.');
+      }
       const key = getOtpKey(config);
       const storage = await openDatabase(config.dataDir, key, { recipient: loadRecipient(config) });
       db = storage.db;
+      if (action === 'admin:approval') {
+        const pin = existingApproval(db, key, username, config.adminCertFingerprint);
+        await display('ADMIN_ENROLLMENT_PIN=' + pin + '\n');
+        return;
+      }
       const reset = action === 'admin:reset';
       const credentials = await provisionAdmin(db, key, username, reset, storage.vault.trafficKey);
       if (reset) console.error(JSON.stringify({ event: 'admin_reset', at: new Date().toISOString() }));

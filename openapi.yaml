@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Тихая форма API
-  version: 2.1.0
+  version: 3.0.0
   description: >-
     API каталога и записи на мастер-классы. Административные операции выполняются через закрытый доступ.
     Для операций GET также доступен HEAD. OPTIONS сообщает допустимые методы в Allow после проверки доступа.
@@ -220,8 +220,9 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [version]
+              required: [version, code]
               properties:
+                code: {$ref: '#/components/schemas/ActionCode'}
                 version: {type: integer, minimum: 1}
       responses:
         '200':
@@ -275,8 +276,9 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [status, version]
+              required: [status, version, code]
               properties:
+                code: {$ref: '#/components/schemas/ActionCode'}
                 status: {$ref: '#/components/schemas/Status'}
                 version: {type: integer, minimum: 1, description: Версия из списка заявок}
       responses:
@@ -391,6 +393,11 @@ components:
       required: true
       schema: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
   schemas:
+    ActionCode:
+      type: string
+      pattern: '^[0-9]{6}$'
+      writeOnly: true
+      description: Новый одноразовый код TOTP для одной операции. Код входа и резервные коды не подходят.
     RemainingMs:
       type: integer
       minimum: 0
@@ -430,7 +437,7 @@ components:
       description: Некорректный JSON или тело не является объектом
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Forbidden:
-      description: Origin или CSRF-токен не прошли проверку
+      description: Источник, CSRF-токен или подтверждение операции не прошли проверку
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Unauthorized:
       description: Сессия отсутствует или истекла либо данные для входа неверны

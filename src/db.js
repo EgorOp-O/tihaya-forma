@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { constants as sqlite, DatabaseSync } from 'node:sqlite';
 import { assertPrivateLocation, resolveStoragePath } from './config.js';
 import { adminIdentityKey, adminLookup, bookingKey, keyId, passwordContext, passwordKey, peerRef, seal, sessionTag, unseal, validSessionTag } from './secrets.js';
-import { bookingTag, contactContext as storedContactContext, contactVault, encryptForRecipient, readContact, storeContact, verifyBooking } from './contacts.js';
+import { ageArmorHeader, protectLegacyEnvelope, bookingTag, contactContext as storedContactContext, contactVault, encryptForRecipient, readContact, storeContact, verifyBooking } from './contacts.js';
 import { appendHistory, rebuildHistory, verifyHistory } from './history.js';
 
 const workshops = [
@@ -17,6 +17,15 @@ const workshops = [
 export const statuses = ['new', 'confirmed', 'declined'];
 export const pageSize = 20;
 const idleTimeout = 10 * 60 * 1000;
+
+// HTTP connections require a registered verifier even if a future route omits the code.
+const serverVerifiers = new WeakMap();
+function verifyAction(db, session, code) {
+  if (!serverVerifiers.has(db)) return null; // Offline maintenance.
+  const verify = serverVerifiers.get(db);
+  if (!verify) throw new Error('Не настроено подтверждение действий.');
+  return verify(db, session, code);
+}
 
 const serverTables = new Map([
   ['workshops', 'r'], ['bookings', 'ri'], ['admins', 'r'], ['sessions', 'rid'],
@@ -42,6 +51,39 @@ function authorizeServerSql(action, table, column, database, schemaObject) {
   if (operation && serverTables.get(table)?.includes(operation)) return sqlite.SQLITE_OK;
   if (action === sqlite.SQLITE_UPDATE && serverUpdates.get(table)?.has(column)) return sqlite.SQLITE_OK;
   return sqlite.SQLITE_DENY;
+}
+
+// The public HTTP handlers never need account, session or history access.
+const visitorTables = new Map([
+  ['workshops', 'r'], ['bookings', 'ri'], ['booking_sources', 'rid'], ['booking_retries', 'rid'],
+]);
+
+function authorizeVisitorSql(action, table, column, database, schemaObject) {
+  if (schemaObject) return sqlite.SQLITE_DENY;
+  if (action === sqlite.SQLITE_SELECT || action === sqlite.SQLITE_TRANSACTION) return sqlite.SQLITE_OK;
+  const operation = tableActions.get(action);
+  return database === 'main' && operation && visitorTables.get(table)?.includes(operation)
+    ? sqlite.SQLITE_OK : sqlite.SQLITE_DENY;
+}
+
+export function openVisitorStore(dataDir, vault) {
+  const path = join(dataDir, 'studio.sqlite');
+  checkDatabaseFiles(path);
+  const connection = new DatabaseSync(path, { timeout: 150, defensive: true, allowExtension: false });
+  try {
+    connection.exec('PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY');
+    connection.setAuthorizer(authorizeVisitorSql);
+    const lookup = connection.prepare('SELECT 1 FROM workshops WHERE slug = ?');
+    return Object.freeze({
+      workshops: () => listWorkshops(connection),
+      hasWorkshop: slug => Boolean(lookup.get(slug)),
+      book: (fields, source, retry) => insertPublicBooking(connection, vault, fields, Date.now(), source, retry),
+      close: () => connection.close(),
+    });
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
 }
 
 const windowsAcl = String.raw`
@@ -127,7 +169,7 @@ export function holdStorageLease(dataDir, exclusive = false) {
   }
 }
 
-export async function openDatabase(dataDir, masterKey, { server = false, recipient = null } = {}) {
+export async function openDatabase(dataDir, masterKey, { server = false, recipient = null, confirmAction } = {}) {
   const vault = contactVault(masterKey, recipient);
   privateDir(dataDir);
   const path = join(dataDir, 'studio.sqlite');
@@ -140,6 +182,7 @@ export async function openDatabase(dataDir, masterKey, { server = false, recipie
       PRAGMA trusted_schema = OFF;
       PRAGMA foreign_keys = ON;
       PRAGMA secure_delete = ON;
+      PRAGMA temp_store = MEMORY;
     `);
     // This connection is not exposed until the entire migration has committed.
     db.exec('BEGIN IMMEDIATE');
@@ -230,6 +273,7 @@ export async function openDatabase(dataDir, masterKey, { server = false, recipie
     if (server) {
       db.exec('PRAGMA busy_timeout = 150');
       db.setAuthorizer(authorizeServerSql);
+      serverVerifiers.set(db, confirmAction);
     }
     return { db, vault };
   } catch (error) {
@@ -567,10 +611,9 @@ export function listBookings(db, vault, status, page) {
     counts[row.status] = row.total;
   }
   const total = status ? counts[status] : Object.values(counts).reduce((sum, count) => sum + count, 0);
-  const where = status ? 'WHERE b.status = ?' : '';
   const bookings = db.prepare(`SELECT b.*, w.title FROM bookings b JOIN workshops w ON b.workshop = w.slug
-      ${where} ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?`)
-    .all(...(status ? [status] : []), pageSize, (page - 1) * pageSize)
+      WHERE (? IS NULL OR b.status = ?) ORDER BY b.created_at DESC, b.id DESC LIMIT ? OFFSET ?`)
+    .all(status || null, status || null, pageSize, (page - 1) * pageSize)
     .map(row => {
       verifyBooking(vault, row);
       return { id: row.id, workshop: row.title, guests: row.guests, status: row.status, version: row.version, createdAt: row.created_at };
@@ -578,7 +621,7 @@ export function listBookings(db, vault, status, page) {
   return { bookings, counts, total, page, pageSize, contactMode: vault.recipient ? 'offline' : 'local' };
 }
 
-export function releaseContact(db, vault, sessionKey, id, version, session, ip, now = Date.now()) {
+export function releaseContact(db, vault, sessionKey, id, version, session, ip, now = Date.now(), code) {
   return transaction(db, () => {
     const active = activeSession(db, sessionKey, session.hash, ip, now);
     if (active?.username !== session.username) return { error: 401 };
@@ -590,13 +633,15 @@ export function releaseContact(db, vault, sessionKey, id, version, session, ip, 
     const reads = db.prepare('SELECT accessed_at FROM contact_reads ORDER BY accessed_at DESC LIMIT 100').all();
     const retryAt = Math.max((reads[9]?.accessed_at ?? -60000) + 60000, (reads[99]?.accessed_at ?? -3600000) + 3600000);
     if (retryAt > now) return { retryAfter: Math.ceil((retryAt - now) / 1000) };
+    const denied = verifyAction(db, session, code);
+    if (denied) return denied;
     const contact = readContact(vault, row);
     db.prepare('INSERT INTO contact_reads (accessed_at) VALUES (?)').run(now);
     return { contact };
   });
 }
 
-export function changeStatus(db, vault, sessionKey, id, status, version, session, ip) {
+export function changeStatus(db, vault, sessionKey, id, status, version, session, ip, code) {
   return transaction(db, () => {
     const active = activeSession(db, sessionKey, session.hash, ip, Date.now(), true);
     if (active?.username !== session.username) return { error: 401 };
@@ -605,10 +650,42 @@ export function changeStatus(db, vault, sessionKey, id, status, version, session
     verifyBooking(vault, current);
     verifyHistory(db, vault.key);
     if (current.version !== version) return { error: 409 };
+    const denied = verifyAction(db, session, code);
+    if (denied) return denied;
     if (current.status === status) return { id, status, version };
     const tag = bookingTag(vault, { ...current, status, version: version + 1 });
     db.prepare('UPDATE bookings SET status = ?, version = version + 1, integrity_tag = ? WHERE id = ?').run(status, tag, id);
     appendHistory(db, vault.key, { bookingId: id, username: session.username, from: current.status, to: status, at: Date.now() });
     return { id, status, version: version + 1 };
   });
+}
+
+// Maintenance connection only. A single transaction also protects interrupted upgrades.
+export async function upgradeLegacyContacts(db, vault) {
+  if (!vault.recipient?.encrypter) throw new Error('Нужен гибридный ключ age.');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    verifyHistory(db, vault.key);
+    const batch = db.prepare('SELECT * FROM bookings WHERE id > ? ORDER BY id LIMIT 64');
+    const update = db.prepare('UPDATE bookings SET recipient_id = ?, contact_ciphertext = ?, integrity_tag = ? WHERE id = ?');
+    let after = '';
+    let changed = 0;
+    for (let rows = batch.all(after); rows.length; rows = batch.all(after)) {
+      for (const row of rows) {
+        after = row.id;
+        const { envelope } = readContact(vault, row);
+        if (envelope.startsWith(ageArmorHeader)) continue;
+        const wrapped = await protectLegacyEnvelope(vault.recipient, row.id, row.recipient_id, envelope);
+        row.recipient_id = vault.recipient.id;
+        row.contact_ciphertext = storeContact(vault, { id: row.id, envelope: wrapped });
+        update.run(row.recipient_id, row.contact_ciphertext, bookingTag(vault, row), row.id);
+        changed++;
+      }
+    }
+    db.exec('COMMIT');
+    return changed;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
 }

@@ -27,7 +27,7 @@ function readBounded(path) {
   return readFileSync(path, 'utf8');
 }
 
-const [action, directory, file] = process.argv.slice(2);
+const [action, directory, file, previousDirectory] = process.argv.slice(2);
 try {
   if (!process.stdin.isTTY || !process.stdout.isTTY || !directory || !isAbsolute(directory)) {
     throw new Error('Нужны интерактивный терминал и абсолютный путь к каталогу ключей.');
@@ -62,7 +62,17 @@ try {
     const privateKey = readBounded(privatePath);
     const code = await promptPassphrase();
     try {
-      const contact = await decryptContact(envelope, id, privateKey, code);
+      const contact = await decryptContact(envelope, id, privateKey, code, async () => {
+        if (!previousDirectory || !isAbsolute(previousDirectory)) {
+          console.error('Укажите каталог старого ключа JWE дополнительным аргументом после файла.');
+          throw new Error();
+        }
+        assertPrivateLocation(previousDirectory);
+        const previousPath = join(previousDirectory, 'contacts-private.pem');
+        privateFile(previousPath);
+        console.log('Для старой заявки потребуется также код ключа JWE.');
+        return { privateKey: readBounded(previousPath), passphrase: await promptPassphrase() };
+      });
       const safe = value => value.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, ' ');
       await withOperatorTerminal(display => display(
         'Заявка № ' + id.toUpperCase() + '\n'

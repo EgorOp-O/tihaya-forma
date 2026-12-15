@@ -3,9 +3,9 @@ import https from 'node:https';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
-import { activeSession, changeStatus, holdStorageLease, insertPublicBooking, listBookings, listWorkshops, openDatabase, releaseContact, statuses } from './db.js';
+import { activeSession, changeStatus, holdStorageLease, openVisitorStore, listBookings, openDatabase, releaseContact, statuses } from './db.js';
 import { loadRecipient } from './contacts.js';
-import { changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
+import { confirmAdminAction, changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
   otpFormat, readAdminName, recoveryFormat, reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter, networkKey } from './limits.js';
 import { scopedRef, sessionKey } from './secrets.js';
@@ -21,8 +21,14 @@ const lease = holdStorageLease(config.dataDir);
 const tls = config.production ? loadTls(config) : null;
 const adminTls = config.production ? loadTls(config, Date.now(), true) : null;
 const otpKey = getOtpKey(config);
-const { db, vault } = await openDatabase(config.dataDir, otpKey, { server: true, recipient: loadRecipient(config) });
-const sessionIntegrityKey = sessionKey(otpKey);
+const { db, vault } = await openDatabase(config.dataDir, otpKey, {
+  server: true, recipient: loadRecipient(config),
+  confirmAction: (connection, session, code) => confirmAdminAction(connection, otpKey, session, code),
+});
+const visitors = openVisitorStore(config.dataDir, vault);
+// Form retries survive restarts. Administrative sessions do not.
+const formKey = sessionKey(otpKey);
+const sessionIntegrityKey = randomBytes(32);
 const limit = 4096;
 const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
 const csp = [
@@ -98,7 +104,7 @@ function requireCsrf(req, session) {
 
 function requireFormToken(req, purpose) {
   requireOrigin(req);
-  if (req.headersDistinct['x-csrf-token']?.length !== 1 || !formTokenMatches(sessionIntegrityKey, config, req, purpose)) {
+  if (req.headersDistinct['x-csrf-token']?.length !== 1 || !formTokenMatches(formKey, config, req, purpose)) {
     throw new RequestError(403, 'Форма устарела. Обновите страницу и повторите отправку.');
   }
 }
@@ -196,7 +202,7 @@ function bookingFields(body) {
   const { workshop, name, email, guests, comment = '', consent, website = '' } = body;
   if (website !== '') throw inputError();
   if (typeof workshop !== 'string' || !/^[a-z-]{1,40}$/.test(workshop)
-    || !db.prepare('SELECT 1 FROM workshops WHERE slug = ?').get(workshop)) throw inputError('Выберите мастер-класс.');
+    || !visitors.hasWorkshop(workshop)) throw inputError('Выберите мастер-класс.');
   if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80 || /[\p{Cc}\p{Bidi_Control}]/u.test(name)) throw inputError('Укажите имя от 2 до 80 символов.');
   if (typeof email !== 'string' || email.length > 254 || !/^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/.test(email)
     || /[\p{Cc}\p{Bidi_Control}]/u.test(email)) throw inputError('Укажите действительный адрес электронной почты.');
@@ -211,7 +217,7 @@ function bookingFields(body) {
 async function publicApi(req, res, path, ip) {
   if (path === '/api/workshops') {
     requireMethod(req, res, 'GET');
-    return json(res, 200, { workshops: listWorkshops(db) });
+    return json(res, 200, { workshops: visitors.workshops() });
   }
   if (path === '/api/bookings') {
     requireMethod(req, res, 'POST');
@@ -222,7 +228,7 @@ async function publicApi(req, res, path, ip) {
     const id = randomBytes(8).toString('hex');
     const source = scopedRef(vault.trafficKey, 'booking-source', networkKey(ip));
     const retryRef = scopedRef(vault.trafficKey, 'booking-retry', JSON.stringify([req.headers['x-csrf-token'], fields]));
-    const result = await insertPublicBooking(db, vault, { id, ...fields }, Date.now(), source, retryRef);
+    const result = await visitors.book({ id, ...fields }, source, retryRef);
     enforceQuota(res, result.retryAfter, undefined, 'booking_capacity');
     return json(res, 201, { id: result.id, status: 'new' });
   }
@@ -233,6 +239,9 @@ async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/login') {
     requireMethod(req, res, 'POST');
     requireFormToken(req, 'login');
+    if (config.production && !config.adminApproval?.pin) {
+      throw new RequestError(503, 'Вход пока не подтверждён владельцем сервера.');
+    }
     const { username, password, code } = await readJson(req, res, ['username', 'password', 'code']);
     if (typeof username !== 'string' || !usernameFormat.test(username) || typeof password !== 'string'
       || password.length < 1 || password.length > 128 || typeof code !== 'string'
@@ -251,7 +260,7 @@ async function adminApi(req, res, path, query, ip) {
     enforceQuota(res, retryAfter, 'Слишком много попыток входа. Попробуйте позже.', 'admin_login');
     verifyingPassword = true;
     try {
-      const token = await login(db, otpKey, sessionIntegrityKey, ip, { username, password, code }, vault.trafficKey);
+      const token = await login(db, otpKey, sessionIntegrityKey, ip, { username, password, code }, vault.trafficKey, config.adminApproval);
       if (!token) {
         audit('admin_login_failed', { usernameRef });
         throw new RequestError(401, 'Неверный логин, пароль или код.');
@@ -322,14 +331,23 @@ async function adminApi(req, res, path, query, ip) {
   if ((parts.length === 5 || contactRequest) && parts[3] === 'bookings' && bookingId.test(parts[4])) {
     requireMethod(req, res, contactRequest ? 'POST' : 'PATCH');
     requireCsrf(req, session);
-    const { status, version } = await readJson(req, res, contactRequest ? ['version'] : ['status', 'version']);
+    const { status, version, code } = await readJson(req, res, contactRequest ? ['version', 'code'] : ['status', 'version', 'code']);
+    if (typeof code !== 'string' || !otpFormat.test(code)) throw inputError('Введите новый шестизначный код из приложения.');
     if ((!contactRequest && !statuses.includes(status)) || !Number.isSafeInteger(version) || version < 1) {
       throw inputError('Проверьте статус и версию заявки.');
     }
     const result = contactRequest
-      ? releaseContact(db, vault, sessionIntegrityKey, parts[4], version, session, ip)
-      : changeStatus(db, vault, sessionIntegrityKey, parts[4], status, version, session, ip);
-    if (result.error === 401) throw new RequestError(401, 'Войдите в панель администратора.');
+      ? releaseContact(db, vault, sessionIntegrityKey, parts[4], version, session, ip, Date.now(), code)
+      : changeStatus(db, vault, sessionIntegrityKey, parts[4], status, version, session, ip, code);
+    if (result.error === 429) enforceQuota(res, result.retryAfter, undefined, 'admin_confirmation');
+    if (result.error === 403 || result.error === 401) {
+      audit('admin_confirmation_failed', { actorRef: session.username });
+      if (result.error === 401) {
+        clearAdminBrowser(res);
+        throw new RequestError(401, 'Войдите в панель администратора.');
+      }
+      throw new RequestError(403, 'Код неверен или уже использован. Дождитесь следующего кода.');
+    }
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
     if (contactRequest) {
@@ -349,7 +367,7 @@ function clearAdminBrowser(res) {
 }
 
 const pages = new Map([
-  ['/', () => views.home(listWorkshops(db))], ['/workshops', () => views.catalog(listWorkshops(db))],
+  ['/', () => views.home(visitors.workshops())], ['/workshops', () => views.catalog(visitors.workshops())],
   ['/studio', views.studio], ['/privacy', views.privacy],
 ]);
 
@@ -364,7 +382,7 @@ function routeMethods(path) {
 function publicUtility(res, path) {
   if (path === '/healthz') {
     try {
-      if (!db.prepare('SELECT 1 FROM key_verifier WHERE id = 1').get()) throw new Error('Storage unavailable');
+      if (!visitors.workshops().length) throw new Error('Storage unavailable');
       return json(res, 200, { status: 'ok' });
     } catch { return json(res, 503, { status: 'unavailable' }); }
   }
@@ -454,12 +472,12 @@ async function handle(req, res) {
     }
     if (path === '/admin') {
       const session = currentSession(db, sessionIntegrityKey, config, req, ip);
-      const csrf = session ? null : issueFormToken(sessionIntegrityKey, config, req, res, 'login');
+      const csrf = session ? null : issueFormToken(formKey, config, req, res, 'login');
       return html(res, 200, views.admin(session, csrf));
     }
     if (path === '/booking') {
-      const csrf = issueFormToken(sessionIntegrityKey, config, req, res, 'booking');
-      return html(res, 200, views.booking(listWorkshops(db), query.get('workshop'), csrf));
+      const csrf = issueFormToken(formKey, config, req, res, 'booking');
+      return html(res, 200, views.booking(visitors.workshops(), query.get('workshop'), csrf));
     }
     if (utilities.has(path)) return publicUtility(res, path);
     const asset = assets.get(path);
@@ -563,6 +581,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     if (stopping) return;
     stopping = true;
     await Promise.all(listeners.map(listener => new Promise(resolve => listener.close(resolve))));
+    visitors.close();
     db.close();
     lease.close();
   });

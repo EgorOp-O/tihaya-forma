@@ -168,3 +168,10 @@ textarea { resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
+
+#action-dialog { width: min(94vw, 440px); border: 0; padding: 0; border-radius: 6px; color: var(--ink); background: var(--panel); }
+#action-dialog::backdrop { background: rgb(32 24 16 / 55%); }
+#action-dialog h2, #action-dialog p { margin: 0; }
+#action-dialog p { color: var(--muted); font-size: .94rem; }
+#action-dialog input { letter-spacing: .25em; font-variant-numeric: tabular-nums; }
+#action-dialog form > div { display: flex; gap: .6rem; flex-wrap: wrap; }
