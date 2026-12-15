@@ -531,12 +531,14 @@ test('production HTTPS exposes public pages and closes admin routes without priv
   const client = { cert: await readFile(clientCert), key: await readFile(clientKey) };
   const fingerprint = new X509Certificate(client.cert).fingerprint256.replaceAll(':', '');
   const origin = `https://127.0.0.1:${await availablePort()}`;
+  const adminPort = await availablePort();
+  const adminOrigin = `https://127.0.0.1:${adminPort}`;
   const recipient = generateRecipient();
   const publicFile = join(directory, 'contacts-public.pem');
   await writeFile(publicFile, recipient.publicKey);
   const env = { ...process.env, APP_MODE: 'production', APP_ORIGIN: origin, APP_BIND: '127.0.0.1',
     ADMIN_TLS_CA_FILE: cert, ADMIN_TLS_CERT_SHA256: fingerprint, TRUST_PROXY: '1', TRUSTED_PROXY_IP: '192.0.2.1',
-    TRUSTED_PROXY_CERT_SHA256: '',
+    ADMIN_PORT: String(adminPort), ADMIN_ORIGIN: adminOrigin,
     CONTACTS_PUBLIC_KEY_FILE: publicFile, CONTACTS_PUBLIC_KEY_SHA256: recipient.id,
     APP_DATA_DIR: join(directory, 'storage'), ADMIN_IP: '127.0.0.1', TLS_CERT_FILE: cert, TLS_KEY_FILE: key,
     OTP_ENCRYPTION_KEY: 'aa'.repeat(32), OTP_ENCRYPTION_KEY_FILE: '' };
@@ -580,9 +582,9 @@ test('production HTTPS exposes public pages and closes admin routes without priv
   server.stderr.on('data', chunk => { diagnostics += chunk; });
   try {
     await Promise.race([once(server.stdout, 'data'), once(server, 'exit').then(() => { throw Error(diagnostics); })]);
-    const request = (path, { body, headers, ...options } = {}) => new Promise((resolve, reject) => {
+    const request = (path, { body, headers, endpoint = origin, ...options } = {}) => new Promise((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body);
-      const req = https.request(origin + path, { ca, agent: false, ...options, headers: {
+      const req = https.request(endpoint + path, { ca, agent: false, ...options, headers: {
         ...(payload === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }),
         ...headers,
       } }, response => {
@@ -616,22 +618,25 @@ test('production HTTPS exposes public pages and closes admin routes without priv
     assert.equal((await request('/api/admin/bookings', { headers: { 'X-Forwarded-For': env.ADMIN_IP } })).status, 404);
     assert.match(cookie(loadConfig(env), 'fixture'), /^__Host-forma_session=fixture; HttpOnly; SameSite=Strict; Path=\/; Max-Age=1800; Secure$/);
 
-    const formHeaders = response => ({
+    const formHeaders = (response, source = origin) => ({
       Cookie: response.headers['set-cookie'][0].split(';')[0],
       'X-CSRF-Token': response.body.match(/name="csrf_token" value="([^"]+)"/)[1],
-      Origin: origin,
+      Origin: source,
     });
+    assert.equal((await request('/admin', client)).status, 404);
+    await assert.rejects(request('/admin', { endpoint: adminOrigin }), /certificate|socket hang up/i);
+    Object.assign(client, { endpoint: adminOrigin });
     const loginPage = await request('/admin', client);
     assert.equal(loginPage.status, 200);
     assert.equal((await request('/api/admin/bookings', client)).status, 401);
     const otp = new TOTP({ secret: Secret.fromBase32(admin.otpSecret) });
-    const loggedIn = await request('/api/admin/login', { ...client, headers: formHeaders(loginPage),
+    const loggedIn = await request('/api/admin/login', { ...client, headers: formHeaders(loginPage, adminOrigin),
       method: 'POST', body: { username, password: admin.password, code: otp.generate() } });
     assert.equal(loggedIn.status, 204);
     const sessionCookie = loggedIn.headers['set-cookie'][0].split(';')[0];
     const session = await request('/api/admin/session', { ...client, headers: { Cookie: sessionCookie } });
     assert.equal(session.status, 200);
-    const sessionHeaders = { Cookie: sessionCookie, Origin: origin, 'X-CSRF-Token': JSON.parse(session.body).csrf };
+    const sessionHeaders = { Cookie: sessionCookie, Origin: adminOrigin, 'X-CSRF-Token': JSON.parse(session.body).csrf };
 
     const bookingHeaders = formHeaders(booking);
     const formAge = Date.now() - Number(bookingHeaders['X-CSRF-Token'].split('.')[0]);
@@ -658,7 +663,7 @@ test('production HTTPS exposes public pages and closes admin routes without priv
     assert.deepEqual(await decryptContact(contact.envelope, id, recipient.privateKey, recipient.passphrase),
       { name: submission.body.name, email: submission.body.email, comment: '' });
     const update = { method: 'PATCH', body: { status: 'confirmed', version: item.version } };
-    assert.equal((await request(path, { ...client, ...update, headers: { Origin: origin, Cookie: sessionCookie } })).status, 403);
+    assert.equal((await request(path, { ...client, ...update, headers: { Origin: adminOrigin, Cookie: sessionCookie } })).status, 403);
     const updated = await request(path, { ...client, ...update, headers: sessionHeaders });
     assert.equal(updated.status, 200);
     assert.deepEqual(JSON.parse(updated.body), { id, status: 'confirmed', version: item.version + 1 });

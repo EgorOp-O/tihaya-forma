@@ -29,7 +29,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=CI admin CA' \
   -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
   -keyout "$fixtures/admin-ca.key" -out "$fixtures/admin-ca.pem" 2>/dev/null
 printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' > "$fixtures/client.cnf"
-for client in allowed other proxy; do
+for client in allowed other; do
   openssl req -new -newkey rsa:2048 -nodes -subj "/CN=CI $client" \
     -keyout "$fixtures/$client.key" -out "$fixtures/$client.csr" 2>/dev/null
   openssl x509 -req -days 1 -in "$fixtures/$client.csr" -CA "$fixtures/admin-ca.pem" \
@@ -46,6 +46,7 @@ recipient="$(sha256sum "$fixtures/contacts-public.age.pub" | cut -d' ' -f1)"
 fingerprint="$(openssl x509 -in "$fixtures/allowed.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
 sudo ip address add 192.0.2.2/32 dev lo
 sed -e 's|^APP_ORIGIN=.*|APP_ORIGIN=https://127.0.0.1:8443|' \
+  -e 's|^ADMIN_PORT=.*|ADMIN_PORT=9444|' -e 's|^ADMIN_ORIGIN=.*|ADMIN_ORIGIN=https://127.0.0.1:9444|' \
   -e 's|^APP_BIND=.*|APP_BIND=127.0.0.1|' -e 's|^ADMIN_IP=.*|ADMIN_IP=192.0.2.2|' \
   -e "s|^ADMIN_TLS_CERT_SHA256=.*|ADMIN_TLS_CERT_SHA256=$fingerprint|" \
   -e "s|^CONTACTS_PUBLIC_KEY_SHA256=.*|CONTACTS_PUBLIC_KEY_SHA256=$recipient|" \
@@ -65,12 +66,20 @@ curl --silent --show-error --fail --retry 8 --retry-connrefused --retry-delay 1 
   --cacert "$fixtures/original.pem" "$origin/api/workshops" >/dev/null
 admin_response() {
   curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' \
-    --cacert "$fixtures/original.pem" "$@" "$origin/admin"
+    --cacert "$fixtures/original.pem" "$@"
 }
-test "$(admin_response --cert "$fixtures/allowed.pem" --key "$fixtures/allowed.key")" = 404
-test "$(admin_response --interface 192.0.2.2)" = 404
-test "$(admin_response --interface 192.0.2.2 --cert "$fixtures/other.pem" --key "$fixtures/other.key")" = 404
-test "$(admin_response --interface 192.0.2.2 --cert "$fixtures/allowed.pem" --key "$fixtures/allowed.key")" = 200
+admin_origin=https://127.0.0.1:9444
+test "$(admin_response "$origin/admin")" = 404
+if admin_response "$admin_origin/admin" >/dev/null 2>&1; then
+  printf '%s\n' 'Private admin accepted a TLS connection without a certificate.' >&2
+  exit 1
+fi
+if admin_response --cert "$fixtures/original.pem" --key "$fixtures/privkey.pem" "$admin_origin/admin" >/dev/null 2>&1; then
+  printf '%s\n' 'Private admin accepted a certificate from an untrusted CA.' >&2
+  exit 1
+fi
+test "$(admin_response --cert "$fixtures/other.pem" --key "$fixtures/other.key" "$admin_origin/admin")" = 404
+test "$(admin_response --cert "$fixtures/allowed.pem" --key "$fixtures/allowed.key" "$admin_origin/admin")" = 200
 
 pid="$(systemctl show -p MainPID --value tihaya-forma.service)"
 test "$(systemctl show -p MemorySwapMax --value tihaya-forma.service)" = 0
@@ -118,19 +127,8 @@ sudo install -m 0644 "$fixtures/renewed.pem" /etc/tihaya-forma/tls/fullchain.pem
 sudo systemctl stop tihaya-forma.service
 sudo bash /opt/tihaya-forma/manage-service.sh key:rotate
 test ! -f /etc/tihaya-forma/credentials/storage.next.cred
-proxy_fingerprint="$(openssl x509 -in "$fixtures/proxy.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':')"
-printf 'TRUST_PROXY=1\nTRUSTED_PROXY_IP=127.0.0.1\nTRUSTED_PROXY_CERT_SHA256=%s\n' "$proxy_fingerprint" \
+printf 'TRUST_PROXY=1\nTRUSTED_PROXY_IP=127.0.0.1\n' \
   | sudo tee -a /etc/tihaya-forma/production.env >/dev/null
 sudo systemctl start tihaya-forma.service
-proxy_cert="$(jq -sRr @uri "$fixtures/allowed.pem")"
-proxy_headers=(-H 'X-Forwarded-Proto: https' -H 'X-Forwarded-For: 192.0.2.2' -H "X-Forma-Client-Cert: $proxy_cert")
-proxied() {
-  curl --silent --show-error --retry 5 --retry-connrefused --retry-delay 1 --max-time 5 \
-    --output /dev/null --write-out '%{http_code}' --cacert "$fixtures/renewed.pem" "$@" "$origin/admin"
-}
-test "$(proxied "${proxy_headers[@]}")" = 404
-test "$(proxied "${proxy_headers[@]}" --cert "$fixtures/proxy.pem" --key "$fixtures/proxy.key")" = 200
-test "$(proxied "${proxy_headers[@]}" --cert "$fixtures/other.pem" --key "$fixtures/other.key")" = 404
-test "$(proxied "${proxy_headers[@]}" -H 'X-Forwarded-For: 192.0.2.3' --cert "$fixtures/proxy.pem" --key "$fixtures/proxy.key")" = 404
 bash test/public-nginx.sh "$fixtures"
 printf 'Verified isolation, IP and mTLS, certificate reload, storage rotation and trusted proxy transport.\n'

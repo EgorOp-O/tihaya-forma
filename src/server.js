@@ -9,7 +9,7 @@ import { changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatc
   otpFormat, readAdminName, recoveryFormat, reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter, networkKey } from './limits.js';
 import { scopedRef, sessionKey } from './secrets.js';
-import { loadTls } from './tls.js';
+import { adminClientAllowed, loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
 import { apiRouteMethods } from './api-routes.js';
 import { assets, appScript } from './assets.js';
@@ -19,6 +19,7 @@ const config = loadConfig();
 requireUnprivileged(config);
 const lease = holdStorageLease(config.dataDir);
 const tls = config.production ? loadTls(config) : null;
+const adminTls = config.production ? loadTls(config, Date.now(), true) : null;
 const otpKey = getOtpKey(config);
 const { db, vault } = await openDatabase(config.dataDir, otpKey, { server: true, recipient: loadRecipient(config) });
 const sessionIntegrityKey = sessionKey(otpKey);
@@ -71,9 +72,12 @@ function requireMethod(req, res, method) {
   throw new RequestError(405, 'Метод не поддерживается.');
 }
 
+const privateListener = req => config.production && req.socket.localPort === config.adminPort;
+const requestOrigin = req => privateListener(req) ? config.adminOrigin : config.origin;
+
 function requireOrigin(req) {
   const fetchSite = req.headersDistinct['sec-fetch-site'];
-  if (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== config.origin.origin
+  if (req.headersDistinct.origin?.length !== 1 || req.headers.origin !== requestOrigin(req).origin
     || (fetchSite && (fetchSite.length !== 1 || fetchSite[0] !== 'same-origin'))) {
     throw new RequestError(403, 'Источник запроса запрещён.');
   }
@@ -415,15 +419,17 @@ async function handle(req, res) {
   });
   try {
     const adminPath = path === '/admin' || path === '/api/admin' || path.startsWith('/api/admin/');
-    const identity = clientIdentity(config, req);
-    if (!identity) throw new RequestError(adminPath ? 404 : 403, 'Доступ запрещён.');
-    const { ip } = identity;
-    const allowedAdmin = adminPath && adminBrowserAllowed(req) && config.adminAddressAllowed(ip) && identity.adminTransport();
+    const privateAccess = privateListener(req);
+    const ip = clientIdentity(config, req, privateAccess);
+    if (!ip) throw new RequestError(adminPath ? 404 : 403, 'Доступ запрещён.');
+    const allowedAdmin = adminPath && adminBrowserAllowed(req) && (config.production
+      ? privateAccess && ip === '127.0.0.1' && adminClientAllowed(config, req.socket)
+      : config.adminAddressAllowed(ip));
     if (config.production) {
       const retryAfter = (allowedAdmin ? takeAdminRequest : takePublicRequest)(ip);
       enforceQuota(res, retryAfter, undefined, allowedAdmin ? 'admin_requests' : 'public_requests');
     }
-    if (req.headersDistinct.host?.length !== 1 || req.headers.host !== config.origin.host) throw new RequestError(421, 'Адрес сервера не совпадает.');
+    if (req.headersDistinct.host?.length !== 1 || req.headers.host !== requestOrigin(req).host) throw new RequestError(421, 'Адрес сервера не совпадает.');
     if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(rawPath) || rawPath.startsWith('//')
       || /[^\x21-\x7e]/.test(target)) throw new RequestError(404, 'Ресурс не найден.');
     const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
@@ -434,7 +440,7 @@ async function handle(req, res) {
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
     if (path === '/api/workshops' && config.catalogOrigins.size) catalogCors(req, res);
     if (allow && path !== rawPath) {
-      const location = new URL(config.origin);
+      const location = new URL(requestOrigin(req));
       location.pathname = path;
       location.search = index < 0 ? '' : target.slice(index);
       return res.writeHead(308, { Location: location.href }).end();
@@ -488,60 +494,76 @@ const options = { maxHeaderSize: 8192, headersTimeout: 8000, requestTimeout: 120
   connectionsCheckingInterval: 1000, keepAliveTimeout: 3000 };
 const server = config.production ? https.createServer({ ...options, ...tls, handshakeTimeout: 8000 },
   handle) : http.createServer(options, handle);
-server.maxRequestsPerSocket = 100;
-server.maxConnections = config.maxConnections;
-server.setTimeout(15000, socket => socket.destroy());
-server.on('checkContinue', (req, res) => {
-  socketsWithResponse.add(req.socket);
-  res.writeHead(417, { Connection: 'close' }).end();
-});
-server.on('clientError', (error, socket) => {
-  if (!socket.writable || socketsWithResponse.has(socket) || error.code === 'ECONNRESET') return socket.destroy();
-  const status = error.code === 'HPE_HEADER_OVERFLOW' ? '431 Request Header Fields Too Large' : '400 Bad Request';
-  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-});
-server.on('error', error => {
-  reportError(error);
-  process.exitCode = 1;
-  server.close(closeStorage);
-});
+const adminServer = config.production ? https.createServer({ ...options, ...adminTls, handshakeTimeout: 8000 }, handle) : null;
+const listeners = adminServer ? [server, adminServer] : [server];
+
+for (const server of listeners) {
+  server.maxRequestsPerSocket = 100;
+  server.maxConnections = config.maxConnections;
+  server.setTimeout(15000, socket => socket.destroy());
+  server.on('checkContinue', (req, res) => {
+    socketsWithResponse.add(req.socket);
+    res.writeHead(417, { Connection: 'close' }).end();
+  });
+  server.on('clientError', (error, socket) => {
+    if (!socket.writable || socketsWithResponse.has(socket) || error.code === 'ECONNRESET') return socket.destroy();
+    const status = error.code === 'HPE_HEADER_OVERFLOW' ? '431 Request Header Fields Too Large' : '400 Bad Request';
+    socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  });
+  server.on('error', error => {
+    reportError(error);
+    process.exit(1);
+  });
+  if (config.production) {
+    server.on('connection', socket => {
+      const ip = canonicalIp(socket.remoteAddress);
+      const adminPeer = server === adminServer;
+      if (!ip || (adminPeer ? takeAdminConnection : takeConnection)(ip)) {
+        countLimitEvent('connection_rate');
+        socket.destroy();
+        return;
+      }
+      const release = (adminPeer ? trackAdminConnection : trackConnection)(ip);
+      if (release) socket.once('close', release);
+      else {
+        countLimitEvent('concurrent_connections');
+        socket.destroy();
+      }
+    });
+    server.on('drop', () => countLimitEvent('server_connections'));
+  }
+}
+
 process.on('unhandledRejection', error => {
   reportError(error);
   process.exit(1);
 });
-if (config.production) {
-  server.on('connection', socket => {
-    const ip = canonicalIp(socket.remoteAddress);
-    const adminPeer = config.adminAddressAllowed(ip) || config.trustedProxy(ip);
-    if (!ip || (adminPeer ? takeAdminConnection : takeConnection)(ip)) {
-      countLimitEvent('connection_rate');
-      socket.destroy();
-      return;
-    }
-    const release = (adminPeer ? trackAdminConnection : trackConnection)(ip);
-    if (release) socket.once('close', release);
-    else {
-      countLimitEvent('concurrent_connections');
-      socket.destroy();
-    }
-  });
-  server.on('drop', () => countLimitEvent('server_connections'));
-}
 if (config.production && process.platform !== 'win32') {
   process.on('SIGHUP', () => {
     try {
-      server.setSecureContext(loadTls(config));
+      const publicContext = loadTls(config);
+      const adminContext = loadTls(config, Date.now(), true);
+      server.setSecureContext(publicContext);
+      adminServer.setSecureContext(adminContext);
       audit('tls_certificate_reloaded');
     } catch {
       audit('tls_certificate_reload_failed');
     }
   });
 }
-server.listen(config.port, config.bind, () => console.log(`Тихая форма: ${config.origin.origin}`));
-function closeStorage() {
-  db.close();
-  lease.close();
-}
+await Promise.all([
+  new Promise(resolve => server.listen(config.port, config.bind, resolve)),
+  ...(adminServer ? [new Promise(resolve => adminServer.listen(config.adminPort, '127.0.0.1', resolve))] : []),
+]);
+console.log(`Тихая форма: ${config.origin.origin}`);
+
+let stopping = false;
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.once(signal, () => server.close(closeStorage));
+  process.once(signal, async () => {
+    if (stopping) return;
+    stopping = true;
+    await Promise.all(listeners.map(listener => new Promise(resolve => listener.close(resolve))));
+    db.close();
+    lease.close();
+  });
 }

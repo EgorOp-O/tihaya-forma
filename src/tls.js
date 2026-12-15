@@ -12,43 +12,42 @@ const ciphers = [
   'ECDHE-ECDSA-CHACHA20-POLY1305', 'ECDHE-RSA-CHACHA20-POLY1305',
 ].join(':');
 
-export function loadTls(config, now = Date.now()) {
+export function loadTls(config, now = Date.now(), admin = false) {
+  const tlsKey = admin ? config.adminTlsKey : config.tlsKey;
   let key;
   if (config.protectedCredentials) {
-    key = readServiceCredential(config.tlsKey);
+    key = readServiceCredential(tlsKey);
   } else {
-    const keyPath = realpathSync(config.tlsKey);
+    const keyPath = realpathSync(tlsKey);
     assertPrivateLocation(keyPath);
     privateFile(keyPath);
     key = readFileSync(keyPath);
   }
-  const cert = readFileSync(config.tlsCert);
+  const cert = readFileSync(admin ? config.adminTlsCert : config.tlsCert);
   const leaf = new X509Certificate(cert);
   if (!(leaf.validFromDate.getTime() <= now && now < leaf.validToDate.getTime())) {
     throw new Error('Проверьте срок действия TLS-сертификата и системное время.');
   }
-  const host = config.origin.hostname.replace(/^\[|\]$/g, '');
+  const host = (admin ? config.adminOrigin : config.origin).hostname.replace(/^\[|\]$/g, '');
   const matches = isIP(host) ? leaf.checkIP(host) : leaf.checkHost(host, { subject: 'never', partialWildcards: false });
-  if (!matches) throw new Error('TLS-сертификат не соответствует APP_ORIGIN.');
+  if (!matches) throw new Error(admin ? 'TLS-сертификат не соответствует ADMIN_ORIGIN.' : 'TLS-сертификат не соответствует APP_ORIGIN.');
   if (!leaf.checkPrivateKey(createPrivateKey(key))) throw new Error('TLS-ключ не соответствует сертификату.');
   const options = { cert, key, minVersion: 'TLSv1.2', ciphers };
-  if (config.adminCa) {
+  if (admin) {
     assertPrivateLocation(config.adminCa);
     const ca = readFileSync(config.adminCa);
     if (!new X509Certificate(ca).ca) throw new Error('Для ADMIN_TLS_CA_FILE нужен сертификат центра сертификации.');
-    // The public pages accept visitors without a client certificate. Admin routes check it separately.
-    Object.assign(options, { ca, requestCert: true, rejectUnauthorized: false });
+    Object.assign(options, { ca, requestCert: true, rejectUnauthorized: true });
   }
   return options;
 }
 
 export function adminClientAllowed(config, socket, now = Date.now()) {
-  if (!config.adminCa) return true;
   if (!socket.authorized) return false;
   return certificateMatches(socket.getPeerX509Certificate(), config.adminCertFingerprint, now);
 }
 
-export function certificateMatches(cert, fingerprint, now = Date.now()) {
+function certificateMatches(cert, fingerprint, now) {
   return Boolean(fingerprint && cert && cert.fingerprint256.replaceAll(':', '') === fingerprint
     && cert.validFromDate.getTime() <= now && now < cert.validToDate.getTime());
 }

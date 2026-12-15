@@ -14,9 +14,6 @@ sed -e '/^[[:space:]]*listen \[::\]/d' \
   -e "s|/etc/nginx/tls/site-chain.pem|$fixtures/renewed.pem|" \
   -e "s|/etc/nginx/tls/site.key|$fixtures/privkey.pem|" \
   -e "s|/etc/nginx/tls/backend-ca.pem|$fixtures/renewed.pem|" \
-  -e "s|/etc/nginx/tls/admin-ca.pem|$fixtures/admin-ca.pem|" \
-  -e "s|/etc/nginx/tls/upstream-proxy.pem|$fixtures/proxy.pem|" \
-  -e "s|/etc/nginx/tls/upstream-proxy.key|$fixtures/proxy.key|" \
   -e 's/proxy_set_header Host studio.example.net;/proxy_set_header Host 127.0.0.1:8443;\n        proxy_set_header Origin $ci_origin;/' \
   -e "/^[[:space:]]*location \/ {/i\    include \"$site/nginx-public-admin-deny.conf\";" \
   "$site/nginx.example.conf" > "$fixtures/public-site.conf"
@@ -81,8 +78,7 @@ check_headers 201 /api/bookings --cookie "$fixtures/edge.cookies" \
 jq -e '.status == "new" and (.id | test("^[a-f0-9]{16}$"))' "$fixtures/edge.body" >/dev/null
 
 for path in /admin /admin/ /api/admin /api/admin/session /api/admin/bookings; do
-  # A browser with the correct test certificate and network still hits the public 404.
-  check_headers 404 "$path" --interface 192.0.2.2 --cert "$fixtures/allowed.pem" --key "$fixtures/allowed.key"
+  check_headers 404 "$path"
   grep -Ei '^cache-control: no-store' "$fixtures/edge.headers" >/dev/null
   if grep -Ei '^(set-cookie|location):' "$fixtures/edge.headers"; then
     printf 'Public denial unexpectedly set a cookie or redirected.\n' >&2

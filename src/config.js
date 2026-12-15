@@ -95,8 +95,6 @@ export function loadConfig(env = process.env) {
     throw new Error('Проверьте ADMIN_IP для production.');
   }
   const trustedProxy = trustProxy ? ipList(env.TRUSTED_PROXY_IP, 'TRUSTED_PROXY_IP') : () => false;
-  const proxyCertificate = trustProxy ? env.TRUSTED_PROXY_CERT_SHA256?.toUpperCase() : null;
-  if (proxyCertificate && !/^[A-F0-9]{64}$/.test(proxyCertificate)) throw new Error('Проверьте TRUSTED_PROXY_CERT_SHA256.');
 
   const root = platform() === 'win32' ? env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
     : env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
@@ -146,9 +144,24 @@ export function loadConfig(env = process.env) {
   if (!contactUrl || !['https:', 'mailto:'].includes(contactUrl.protocol) || /[\s\p{Cc}]/u.test(securityContact)) {
     throw new Error('Проверьте SECURITY_CONTACT.');
   }
-  return Object.freeze({ production, origin, adminIp, adminAddressAllowed, trustedProxy, proxyCertificate, adminCa, adminCertFingerprint, bind, dataDir,
+  const port = bounded(env, 'APP_PORT', Number(origin.port || (production ? 443 : 80)), 1, 65535);
+  const adminPort = production ? bounded(env, 'ADMIN_PORT', 9443, 1024, 65535) : null;
+  const adminOrigin = production ? URL.parse(env.ADMIN_ORIGIN || `https://127.0.0.1:${adminPort}`) : null;
+  if (production && (adminPort === port || !adminOrigin || adminOrigin.protocol !== 'https:'
+    || !['localhost', '127.0.0.1'].includes(adminOrigin.hostname) || Number(adminOrigin.port) !== adminPort
+    || (env.ADMIN_ORIGIN && env.ADMIN_ORIGIN !== adminOrigin.origin))) {
+    throw new Error('Укажите отдельный локальный HTTPS-адрес ADMIN_ORIGIN с портом ADMIN_PORT.');
+  }
+  const adminTlsCert = env.ADMIN_TLS_CERT_FILE || env.TLS_CERT_FILE;
+  const adminTlsKey = env.ADMIN_TLS_CERT_FILE
+    ? (protectedCredentials ? join(env.CREDENTIALS_DIRECTORY, 'admin-tls.key') : env.ADMIN_TLS_KEY_FILE)
+    : tlsKey;
+  if (production && (!isAbsolute(adminTlsCert ?? '') || !isAbsolute(adminTlsKey ?? ''))) {
+    throw new Error('Укажите абсолютные пути TLS для закрытого входа.');
+  }
+  return Object.freeze({ production, origin, adminOrigin, adminPort, adminIp, adminAddressAllowed, trustedProxy, adminCa, adminCertFingerprint, bind, dataDir,
     securityContact, hstsPreload: env.HSTS_PRELOAD === '1', catalogOrigins,
-    port: bounded(env, 'APP_PORT', Number(origin.port || (production ? 443 : 80)), 1, 65535),
+    port, adminTlsCert, adminTlsKey,
     peerConnections: bounded(env, 'PEER_CONNECTIONS', 64, 8, 512),
     maxConnections: bounded(env, 'MAX_CONNECTIONS', 512, 64, 2048),
     tlsCert: env.TLS_CERT_FILE, tlsKey, protectedCredentials, contactsPublicFile, contactsFingerprint, contactsRequirePq,

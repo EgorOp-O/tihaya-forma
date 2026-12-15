@@ -13,9 +13,9 @@ profile tihaya-forma flags=(attach_disconnected,mediate_deleted) {
   /opt/tihaya-forma/node_modules/** r,
   /opt/tihaya-forma/package.json r,
 
-  /etc/tihaya-forma/tls/{fullchain,admin-ca}.pem r,
+  /etc/tihaya-forma/tls/{fullchain,admin-ca,admin-server}.pem r,
   /etc/tihaya-forma/{contacts-public.pem,contacts-public.age.pub} r,
-  /run/credentials/tihaya-forma.service/{storage,tls}.key r,
+  /run/credentials/tihaya-forma.service/{storage,tls,admin-tls}.key r,
 
   owner /var/lib/tihaya-forma/ r,
   owner /var/lib/tihaya-forma/{studio,maintenance}.sqlite{,-journal,-wal,-shm} rwk,
