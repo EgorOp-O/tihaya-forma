@@ -1,18 +1,34 @@
-export const apiMethods = new Map([
-  ['/api/workshops', 'GET, HEAD'],
-  ['/api/bookings', 'POST'],
-  ['/api/admin/login', 'POST'],
-  ['/api/admin/session', 'GET, HEAD'],
-  ['/api/admin/logout', 'POST'],
-  ['/api/admin/bookings', 'GET, HEAD'],
-  ['/api/admin/bookings/{id}', 'PATCH'],
-  ['/api/admin/bookings/{id}/contact', 'POST'],
-  ['/api/admin/password', 'POST'],
-  ['/api/admin/sessions/revoke', 'POST'],
-  ['/healthz', 'GET, HEAD'],
-]);
+const definitions = [
+  ['/api/workshops', 'GET', 'listWorkshops'],
+  ['/api/bookings', 'POST', 'createBooking'],
+  ['/api/admin/login', 'POST', 'adminLogin'],
+  ['/api/admin/session', 'GET', 'getAdminSession'],
+  ['/api/admin/logout', 'POST', 'adminLogout'],
+  ['/api/admin/bookings', 'GET', 'listBookings'],
+  ['/api/admin/bookings/{id}', 'PATCH', 'updateBookingStatus'],
+  ['/api/admin/bookings/{id}/contact', 'POST', 'releaseBookingContact'],
+  ['/api/admin/password', 'POST', 'changeAdminPassword'],
+  ['/api/admin/sessions/revoke', 'POST', 'revokeAdminSessions'],
+  ['/healthz', 'GET', 'health'],
+];
 
-export function apiRouteMethods(path) {
-  const template = path.replace(/^(\/api\/admin\/bookings\/)[a-f0-9]{16}(\/contact)?$/, '$1{id}$2');
-  return apiMethods.get(template);
+const routes = new Map(definitions.map(([path, method, operation]) => [
+  path, Object.freeze({ method, operation, allow: method === 'GET' ? 'GET, HEAD' : method }),
+]));
+export const apiMethods = new Map([...routes].map(([path, route]) => [path, route.allow]));
+
+export function resolveApiRoute(path) {
+  const match = /^\/api\/admin\/bookings\/([a-f0-9]{16})(\/contact)?$/.exec(path);
+  if (!match) return path.includes('{') ? undefined : routes.get(path);
+  const route = routes.get('/api/admin/bookings/{id}' + (match[2] ?? ''));
+  return route && { ...route, id: match[1] };
+}
+
+// Older clients may omit Fetch Metadata. These checks supplement authentication,
+// Origin and CSRF validation, and never grant access by themselves.
+export function apiFetchAllowed(headers) {
+  const mode = headers['sec-fetch-mode'];
+  const dest = headers['sec-fetch-dest'];
+  return (!mode || (mode.length === 1 && ['cors', 'same-origin'].includes(mode[0])))
+    && (!dest || (dest.length === 1 && dest[0] === 'empty'));
 }

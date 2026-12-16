@@ -15,7 +15,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Secret, TOTP } from 'otpauth';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { parse as parseYaml } from 'yaml';
-import { apiMethods } from '../src/api-routes.js';
+import { apiMethods, resolveApiRoute } from '../src/api-routes.js';
 import { requestBodies } from '../src/api-input.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { existingApproval, cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
@@ -80,6 +80,10 @@ test('OpenAPI lists every HTTP API route and its primary methods', () => {
     const documented = Object.keys(contract.paths[path]).filter(method => httpMethods.includes(method)).sort();
     const implemented = allow.split(', ').filter(method => method !== 'HEAD').map(method => method.toLowerCase()).sort();
     assert.deepEqual(documented, implemented, path);
+    const route = resolveApiRoute(path.replace('{id}', '0123456789abcdef'));
+    assert.equal(route.method.toLowerCase(), implemented[0]);
+    assert.equal(route.operation, contract.paths[path][implemented[0]].operationId);
+    assert.equal(route.id, path.includes('{id}') ? '0123456789abcdef' : undefined);
   }
 });
 
@@ -388,6 +392,20 @@ async function bookingFlow(t, offline) {
     assert.ok(remainingMs > 0 && remainingMs <= 600000);
     assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
     const antiCsrf = { Cookie, 'X-CSRF-Token': csrf };
+    if (!offline) {
+      for (const extra of [{ 'Sec-Fetch-Dest': 'document' }, { Origin: catalogOrigin }]) {
+        const blocked = await request('/api/admin/session', { headers: { Cookie, ...extra } });
+        await contractResponse(blocked, 'GET', '/api/admin/session', 404);
+      }
+      const sameOrigin = { Cookie, Origin: origin, 'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Site': 'same-origin' };
+      await contractResponse(await request('/api/admin/session', { headers: sameOrigin }), 'GET', '/api/admin/session', 200);
+      const wrongMethod = await request('/api/admin/logout', { headers: sameOrigin });
+      assert.equal(wrongMethod.status, 405);
+      assert.equal(wrongMethod.headers.get('allow'), 'POST');
+      const missing = await request('/api/admin/unknown', { headers: sameOrigin });
+      assert.equal(missing.status, 404);
+      assert.deepEqual(Object.keys(await missing.json()), ['error']);
+    }
 
     await contractResponse(await request('/api/admin/bookings?page=1&page=2', { headers: { Cookie } }),
       'GET', '/api/admin/bookings', 400);

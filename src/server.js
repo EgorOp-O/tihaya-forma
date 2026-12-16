@@ -13,7 +13,8 @@ import { createBookingLimiter, createConcurrencyLimiter, createRateLimiter, netw
 import { scopedRef, sessionKey } from './secrets.js';
 import { adminClientAllowed, loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
-import { apiRouteMethods } from './api-routes.js';
+import { apiFetchAllowed, resolveApiRoute } from './api-routes.js';
+import { responseBody } from './api-output.js';
 import { assets, appScript, adminScript } from './assets.js';
 import * as views from './views.js';
 
@@ -37,6 +38,7 @@ const { db, vault } = await openDatabase(config.dataDir, otpKey, {
   confirmAction: (connection, session, code) => confirmAdminAction(connection, otpKey, session, code),
 });
 const visitors = openVisitorStore(config.dataDir, vault);
+const offlineContacts = config.production || Boolean(vault.recipient);
 // Form retries survive restarts. Administrative sessions do not.
 const formKey = sessionKey(otpKey);
 const sessionIntegrityKey = randomBytes(32);
@@ -49,7 +51,6 @@ const scriptPolicy = script => [
 const csp = scriptPolicy(appScript);
 const privateCsp = scriptPolicy(adminScript);
 const panelAssets = new Set([adminScript.path, '/assets/style.css', '/assets/favicon.png', '/favicon.ico']);
-const bookingId = /^[a-f0-9]{16}$/;
 const takeBookingAttempt = createBookingLimiter();
 const takePublicRequest = createRateLimiter({ interval: 10000, maxTotal: 1200, perNetwork: 120 });
 const takeAdminRequest = createRateLimiter({ interval: 10000, maxTotal: 120, perNetwork: 120 });
@@ -73,6 +74,11 @@ function send(res, status, type, body) {
 
 function json(res, status, value) {
   send(res, status, 'application/json; charset=utf-8', JSON.stringify(value));
+}
+
+function apiSuccess(res, operation, value) {
+  const body = responseBody(operation, value, offlineContacts);
+  return json(res, operation === 'createBooking' ? 201 : 200, body);
 }
 
 function html(res, status, value) {
@@ -180,13 +186,11 @@ function bookingFields(body) {
   return { workshop, name: name.trim(), email, guests, comment: comment.trim() };
 }
 
-async function publicApi(req, res, path, ip) {
-  if (path === '/api/workshops') {
-    requireMethod(req, res, 'GET');
-    return json(res, 200, { workshops: visitors.workshops() });
+async function publicApi(req, res, operation, ip) {
+  if (operation === 'listWorkshops') {
+    return apiSuccess(res, operation, { workshops: visitors.workshops() });
   }
-  if (path === '/api/bookings') {
-    requireMethod(req, res, 'POST');
+  if (operation === 'createBooking') {
     requireFormToken(req, 'booking');
     const requestRetry = takeBookingAttempt(ip);
     enforceQuota(res, requestRetry, undefined, 'booking_requests');
@@ -196,7 +200,7 @@ async function publicApi(req, res, path, ip) {
     const retryRef = scopedRef(vault.trafficKey, 'booking-retry', JSON.stringify([req.headers['x-csrf-token'], fields]));
     const result = await visitors.book({ id, ...fields }, source, retryRef);
     enforceQuota(res, result.retryAfter, undefined, 'booking_capacity');
-    return json(res, 201, { id: result.id, status: 'new' });
+    return apiSuccess(res, operation, { id: result.id, status: 'new' });
   }
   throw new RequestError(404, 'Ресурс не найден.');
 }
@@ -213,9 +217,8 @@ function requireConfirmation(res, result, session) {
   }
 }
 
-async function adminApi(req, res, path, query, ip) {
-  if (path === '/api/admin/login') {
-    requireMethod(req, res, 'POST');
+async function adminApi(req, res, { operation, id, method }, query, ip) {
+  if (operation === 'adminLogin') {
     requireFormToken(req, 'login');
     if (config.production && !config.adminApproval?.pin) {
       throw new RequestError(503, 'Вход пока не подтверждён владельцем сервера.');
@@ -252,9 +255,8 @@ async function adminApi(req, res, path, query, ip) {
   }
   const session = currentSession(db, sessionIntegrityKey, config, req, ip);
   if (!session) throw new RequestError(401, 'Войдите в панель администратора.');
-  if (path === '/api/admin/password') {
-    requireMethod(req, res, 'POST');
-    requireCsrf(req, session);
+  if (method !== 'GET') requireCsrf(req, session);
+  if (operation === 'changeAdminPassword') {
     const { password, newPassword, code } = await readJson(req, res, requestBodies.changeAdminPassword);
     if (typeof password !== 'string' || password.length < 1 || password.length > 128 ||
         typeof newPassword !== 'string' || newPassword.length < 16 || newPassword.length > 128 ||
@@ -278,15 +280,12 @@ async function adminApi(req, res, path, query, ip) {
     clearAdminBrowser(res);
     return res.writeHead(204).end();
   }
-  if (path === '/api/admin/session') {
-    requireMethod(req, res, 'GET');
-    return json(res, 200, { username: readAdminName(db, otpKey, session.username), csrf: session.csrf,
+  if (operation === 'getAdminSession') {
+    return apiSuccess(res, operation, { username: readAdminName(db, otpKey, session.username), csrf: session.csrf,
       remainingMs: Math.max(0, session.idleUntil - Date.now()) });
   }
-  if (path === '/api/admin/logout' || path === '/api/admin/sessions/revoke') {
-    requireMethod(req, res, 'POST');
-    requireCsrf(req, session);
-    if (path.endsWith('/revoke')) {
+  if (operation === 'adminLogout' || operation === 'revokeAdminSessions') {
+    if (operation === 'revokeAdminSessions') {
       const { code } = await readJson(req, res, requestBodies.revokeAdminSessions);
       if (typeof code !== 'string' || !otpFormat.test(code)) throw inputError('Нужен новый код из приложения.');
       requireConfirmation(res, revokeSessions(db, sessionIntegrityKey, session, ip, code), session);
@@ -299,21 +298,17 @@ async function adminApi(req, res, path, query, ip) {
     clearAdminBrowser(res);
     return res.writeHead(204).end();
   }
-  if (path === '/api/admin/bookings') {
-    requireMethod(req, res, 'GET');
+  if (operation === 'listBookings') {
     const status = query.get('status') ?? '';
     const page = query.get('page') ?? '1';
     if ((status && !statuses.includes(status)) || !/^[1-9][0-9]{0,5}$/.test(page)) throw inputError('Проверьте фильтр и номер страницы.');
     const active = activeSession(db, sessionIntegrityKey, session.hash, ip, Date.now(), true);
     if (!active) throw new RequestError(401, 'Войдите в панель администратора.');
     const result = listBookings(db, vault, status, Number(page));
-    return json(res, 200, { ...result, remainingMs: Math.max(0, active.idleUntil - Date.now()) });
+    return apiSuccess(res, operation, { ...result, remainingMs: Math.max(0, active.idleUntil - Date.now()) });
   }
-  const parts = path.split('/');
-  const contactRequest = parts.length === 6 && parts[5] === 'contact';
-  if ((parts.length === 5 || contactRequest) && parts[3] === 'bookings' && bookingId.test(parts[4])) {
-    requireMethod(req, res, contactRequest ? 'POST' : 'PATCH');
-    requireCsrf(req, session);
+  const contactRequest = operation === 'releaseBookingContact';
+  if (contactRequest || operation === 'updateBookingStatus') {
     const schema = contactRequest ? requestBodies.releaseBookingContact : requestBodies.updateBookingStatus;
     const { status, version, code } = await readJson(req, res, schema);
     if (typeof code !== 'string' || !otpFormat.test(code)) throw inputError('Введите новый шестизначный код из приложения.');
@@ -321,18 +316,19 @@ async function adminApi(req, res, path, query, ip) {
       throw inputError('Проверьте статус и версию заявки.');
     }
     const result = contactRequest
-      ? releaseContact(db, vault, sessionIntegrityKey, parts[4], version, session, ip, Date.now(), code)
-      : changeStatus(db, vault, sessionIntegrityKey, parts[4], status, version, session, ip, code);
+      ? releaseContact(db, vault, sessionIntegrityKey, id, version, session, ip, Date.now(), code)
+      : changeStatus(db, vault, sessionIntegrityKey, id, status, version, session, ip, code);
     requireConfirmation(res, result, session);
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
     if (contactRequest) {
       enforceQuota(res, result.retryAfter, 'Лимит просмотра контактов исчерпан. Попробуйте позже.', 'contact_reads');
-      audit('admin_contact_released', { actorRef: session.username, bookingId: parts[4], version });
-      return json(res, 200, result.contact);
+      const body = responseBody(operation, result.contact, offlineContacts, id);
+      audit('admin_contact_released', { actorRef: session.username, bookingId: id, version });
+      return json(res, 200, body);
     }
     audit('admin_booking_status_changed', { actorRef: session.username, bookingId: result.id, status: result.status, version: result.version });
-    return json(res, 200, result);
+    return apiSuccess(res, operation, result);
   }
   throw new RequestError(404, 'Ресурс не найден.');
 }
@@ -348,9 +344,7 @@ const pages = new Map([
 ]);
 
 const utilities = new Set(['/healthz', '/robots.txt', '/.well-known/security.txt']);
-function routeMethods(path) {
-  const methods = apiRouteMethods(path);
-  if (methods) return methods;
+function pageMethods(path) {
   if (pages.has(path) || assets.has(path) || utilities.has(path) || path === '/admin' || path === '/booking') return 'GET, HEAD';
   return null;
 }
@@ -405,7 +399,8 @@ async function handle(req, res) {
   const index = target.indexOf('?');
   const rawPath = index < 0 ? target : target.slice(0, index);
   const path = rawPath.length > 1 ? rawPath.replace(/\/$/, '') : rawPath;
-  const allow = routeMethods(path);
+  const route = resolveApiRoute(path);
+  const allow = route?.allow ?? pageMethods(path);
   const api = path.startsWith('/api/');
   meter?.track(res);
   let release;
@@ -436,7 +431,19 @@ async function handle(req, res) {
     if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
     if (path === '/api/workshops' && config.catalogOrigins.size) catalogCors(req, res);
-    if (api && allow) checkApiQuery(path, query);
+    if (api && !route) throw new RequestError(404, 'Ресурс не найден.');
+    if (api) checkApiQuery(path, query);
+    if (api && req.method !== 'OPTIONS') {
+      requireMethod(req, res, route.method);
+      if (route.operation !== 'listWorkshops' && !apiFetchAllowed(req.headersDistinct)) {
+        throw new RequestError(adminPath ? 404 : 403, 'Доступ запрещён.');
+      }
+      if (adminPath && route.method === 'GET') {
+        const origin = req.headersDistinct.origin;
+        if ((origin && (origin.length !== 1 || origin[0] !== requestOrigin(req).origin))
+          || req.headers['sec-fetch-site'] === 'none') throw new RequestError(404, 'Ресурс не найден.');
+      }
+    }
     if (allow && path !== rawPath) {
       const location = new URL(requestOrigin(req));
       location.pathname = path;
@@ -444,12 +451,12 @@ async function handle(req, res) {
       return res.writeHead(308, { Location: location.href }).end();
     }
     if (allow && req.method === 'OPTIONS') return res.writeHead(204, { Allow: allow }).end();
-    if (api && allow === req.method && ['POST', 'PATCH'].includes(req.method)) {
+    if (api && route.method !== 'GET') {
       release = (adminPath ? takeAdminWrite : takeBookingWrite)(ip);
       if (!release) enforceQuota(res, 2, undefined, adminPath ? 'admin_inflight' : 'booking_inflight');
     }
-    if (adminPath && api) return await adminApi(req, res, path, query, ip);
-    if (api) return await publicApi(req, res, path, ip);
+    if (adminPath && api) return await adminApi(req, res, route, query, ip);
+    if (api) return await publicApi(req, res, route.operation, ip);
     if (!['GET', 'HEAD'].includes(req.method)) {
       res.setHeader('Allow', 'GET, HEAD');
       throw new RequestError(405, 'Метод не поддерживается.');

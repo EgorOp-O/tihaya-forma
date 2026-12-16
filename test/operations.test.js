@@ -1,13 +1,63 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { checkApiQuery, decodeObject, readJson, requestBodies } from '../src/api-input.js';
+import { apiFetchAllowed, resolveApiRoute } from '../src/api-routes.js';
+import { responseBody } from '../src/api-output.js';
+import { encryptForRecipient, fingerprint } from '../src/contacts.js';
 import { createConcurrencyLimiter } from '../src/limits.js';
 import { createTrafficMeter } from '../src/monitor.js';
 import { checkPublicPages } from '../deploy/public-check.js';
+
+test('only registered API paths resolve and browser metadata must agree with fetch', () => {
+  for (const path of ['/api/unknown', '/api/admin/bookings/{id}', '/api/admin/bookings/123', '/api/admin/bookings/0123456789abcdef/other']) {
+    assert.equal(resolveApiRoute(path), undefined);
+  }
+  assert.ok(apiFetchAllowed({}));
+  for (const mode of ['same-origin', 'cors']) {
+    assert.ok(apiFetchAllowed({ 'sec-fetch-mode': [mode], 'sec-fetch-dest': ['empty'] }));
+  }
+  for (const headers of [{ 'sec-fetch-mode': ['navigate'] }, { 'sec-fetch-dest': ['image'] },
+    { 'sec-fetch-mode': ['cors', 'cors'] }, { 'sec-fetch-dest': ['empty', 'document'] }]) {
+    assert.equal(apiFetchAllowed(headers), false);
+  }
+});
+
+test('API returns only the documented scalar fields, including inside arrays and counters', () => {
+  const extra = { internal: 'private', toJSON: () => ({ internal: 'private' }) };
+  const id = '0123456789abcdef';
+  const item = { id, status: 'new', version: 1, guests: 1, workshop: 'Лепка', createdAt: 123 };
+  const counts = { new: 1, confirmed: 0, declined: 0 };
+  const page = { bookings: [item], counts, total: 1, page: 1, pageSize: 20, remainingMs: 1000, contactMode: 'offline' };
+  const projected = responseBody('listBookings', { ...page, ...extra, counts: { ...counts, ...extra },
+    bookings: [{ ...item, ...extra, email: 'local@example.invalid' }] });
+  assert.deepEqual(JSON.parse(JSON.stringify(projected)), page);
+  assert.deepEqual(responseBody('createBooking', { ...item, ...extra }), { id, status: 'new' });
+  assert.deepEqual(responseBody('updateBookingStatus', { ...item, ...extra }), { id, status: 'new', version: 1 });
+  const workshop = { slug: 'wheel', title: 'Круг', description: 'Мастер-класс', duration: 120, price: 75 };
+  assert.deepEqual(responseBody('listWorkshops', { workshops: [{ ...workshop, ...extra }] }), { workshops: [workshop] });
+  assert.throws(() => responseBody('getAdminSession', { username: 'test' }));
+  assert.throws(() => responseBody('listBookings', { ...page, bookings: [{ ...item, workshop: extra }] }));
+  assert.throws(() => responseBody('listBookings', { ...page, bookings: Array(21).fill(item) }));
+  assert.throws(() => responseBody('unknown', extra));
+});
+
+test('contact responses default to offline mode and never fall back to plaintext', async () => {
+  const contact = { name: 'Тест', email: 'local@example.invalid', comment: '' };
+  const operation = 'releaseBookingContact';
+  assert.throws(() => responseBody(operation, contact));
+  assert.throws(() => responseBody(operation, { envelope: 'text' }, true));
+  const id = '0123456789abcdef';
+  const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 3072 });
+  const envelope = await encryptForRecipient({ key: publicKey, id: fingerprint(publicKey) }, { ...contact, id });
+  assert.deepEqual(responseBody(operation, { ...contact, envelope }, true, id), { envelope });
+  assert.throws(() => responseBody(operation, { envelope }, true, '0000000000000000'));
+  assert.deepEqual(responseBody(operation, { ...contact, envelope }, false), contact);
+});
 
 test('browser forms enable submission only after their required features are available', () => {
   const common = readFileSync(new URL('../src/client-common.js', import.meta.url), 'utf8');
