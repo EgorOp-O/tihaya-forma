@@ -1,9 +1,11 @@
 openapi: 3.1.0
 info:
   title: Тихая форма API
-  version: 3.0.0
+  version: 3.1.0
   description: >-
     API каталога и записи на мастер-классы. Административные операции выполняются через закрытый доступ.
+    Допускаются только перечисленные параметры запроса, каждый не более одного раза.
+    JSON должен быть плоским объектом без повторяющихся имён полей.
     Для операций GET также доступен HEAD. OPTIONS сообщает допустимые методы в Allow после проверки доступа.
 servers:
   - url: http://127.0.0.1:3000
@@ -25,6 +27,7 @@ paths:
                 required: [workshops]
                 properties:
                   workshops: {type: array, items: {$ref: '#/components/schemas/Workshop'}}
+        '400': {$ref: '#/components/responses/BadJson'}
         '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
   /api/bookings:
@@ -69,6 +72,7 @@ paths:
                   status: {const: new}
         '400': {$ref: '#/components/responses/BadJson'}
         '403': {$ref: '#/components/responses/Forbidden'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
@@ -106,6 +110,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
@@ -131,6 +136,7 @@ paths:
                   csrf: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '400': {$ref: '#/components/responses/BadJson'}
         '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
   /api/admin/logout:
@@ -195,6 +201,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
         '422': {$ref: '#/components/responses/Validation'}
+        '400': {$ref: '#/components/responses/BadJson'}
         '429': {$ref: '#/components/responses/RateLimit'}
         '503': {$ref: '#/components/responses/Busy'}
   /api/admin/bookings/{id}/contact:
@@ -252,6 +259,7 @@ paths:
         '409':
           description: Версия заявки устарела
           content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
@@ -303,6 +311,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
@@ -334,6 +343,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/MediaType'}
         '422': {$ref: '#/components/responses/Validation'}
@@ -434,7 +444,7 @@ components:
         createdAt: {type: integer, description: Время создания в миллисекундах Unix}
   responses:
     BadJson:
-      description: Некорректный JSON или тело не является объектом
+      description: Неверный JSON, повтор полей, недопустимые или повторяющиеся параметры запроса
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Forbidden:
       description: Источник, CSRF-токен или подтверждение операции не прошли проверку
@@ -444,6 +454,9 @@ components:
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     NotFound:
       description: Ресурс отсутствует или административный шлюз доступа отклонил запрос
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    RequestTimeout:
+      description: Время приёма тела запроса истекло
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     TooLarge:
       description: Тело запроса больше 4096 байт
@@ -455,7 +468,7 @@ components:
       description: Не пройдена проверка полей запроса
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     RateLimit:
-      description: Превышен лимит запросов или уже выполняется проверка пароля
+      description: Превышен лимит частоты или числа одновременных операций
       headers:
         Retry-After:
           schema: {type: integer, minimum: 1}

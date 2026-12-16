@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { checkApiQuery, decodeObject, readJson } from '../src/api-input.js';
+import { createConcurrencyLimiter } from '../src/limits.js';
+import { createTrafficMeter } from '../src/monitor.js';
+import { checkPublicPages } from '../deploy/public-check.js';
+
+test('work limits are independent, bounded per network and release each slot only once', () => {
+  const booking = createConcurrencyLimiter(1, 2);
+  const admin = createConcurrencyLimiter(1, 1);
+  const first = booking('2001:db8::1');
+  assert.equal(booking('2001:db8::2'), null);
+  const second = booking('192.0.2.1');
+  assert.equal(booking('192.0.2.2'), null);
+  const privateSlot = admin('127.0.0.1');
+  first();
+  first();
+  const third = booking('192.0.2.2');
+  assert.equal(booking('192.0.2.3'), null);
+  second();
+  third();
+  privateSlot();
+});
+
+test('flat input accepts punctuation and distinct keys, rejects ambiguous fields and parameters', () => {
+  const decode = json => decodeObject(Buffer.from(json), ['name', 'comment']);
+  const item = { name: 'Тест', comment: 'Время: 15:00, "цитата": \\ и 🏺' };
+  assert.deepEqual(decode(JSON.stringify(item)), item);
+  assert.throws(() => decode('{"name":"A","n\\u0061me":"B"}'), { status: 400 });
+  assert.throws(() => decode('{"name":"\\ud800"}'), { status: 422 });
+  assert.throws(() => decode('{"comment":[]}'), { status: 422 });
+  const check = value => checkApiQuery('/api/admin/bookings', new URLSearchParams(value));
+  check('status=new&page=1');
+  for (const value of ['status=', 'page=1&page=2', 'other=2']) {
+    assert.throws(() => check(value), { status: 400 });
+  }
+});
+
+test('body reads are bounded and release listeners after completion, cancellation and timeout', async () => {
+  function fixture() {
+    const req = new PassThrough();
+    req.headers = { 'content-type': 'application/json' };
+    req.headersDistinct = { 'content-type': ['application/json'] };
+    const headers = {};
+    const result = readJson(req, { setHeader: (k, v) => { headers[k] = v; } }, ['name'], 50);
+    return { req, headers, result };
+  }
+  const complete = fixture();
+  complete.req.write('{"na');
+  complete.req.end('me":"Test"}');
+  assert.deepEqual(await complete.result, { name: 'Test' });
+  const cancelled = fixture();
+  cancelled.req.destroy();
+  await assert.rejects(cancelled.result, { status: 400 });
+  const timeout = fixture();
+  await assert.rejects(timeout.result, { status: 408 });
+  assert.equal(timeout.headers.Connection, 'close');
+  for (const { req } of [complete, cancelled, timeout]) {
+    assert.equal(req.listenerCount('data'), 0);
+    assert.equal(req.listenerCount('close'), 0);
+    req.destroy();
+  }
+});
+
+test('monitor counts completions and disconnects once across minute boundaries', () => {
+  let time = 0;
+  const meter = createTrafficMeter(() => time);
+  const closed = new EventEmitter();
+  const finished = Object.assign(new EventEmitter(), { writableFinished: true, statusCode: 429 });
+  meter.track(closed);
+  meter.track(finished);
+  closed.emit('close');
+  time = 60000;
+  const first = meter.snapshot();
+  assert.equal(first.active, 1);
+  assert.equal(first.aborted, 1);
+  assert.equal(first.peakActive, 2);
+  finished.emit('finish');
+  finished.emit('close');
+  const second = meter.snapshot();
+  assert.deepEqual(second.responses, { '4xx': 1 });
+  assert.equal(second.active, 0);
+  assert.equal(second.throttled, 1);
+  assert.equal(second.aborted, 0);
+  assert.equal(second.slow, 1);
+  assert.equal(meter.snapshot().throttled, 0);
+});
+
+test('watch checks public content, rejects errors and emits only fixed metadata', async () => {
+  const origin = new URL('https://studio.example.com');
+  const fetchPage = async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.credentials, 'omit');
+    if (url.pathname === '/healthz') return Response.json({ status: 'ok' });
+    if (url.pathname === '/api/workshops') return Response.json({ workshops: [{ slug: 'wheel', title: 'Test' }] });
+    return new Response('<form id="booking-form"><input name="csrf_token"></form>', { headers: { 'Content-Type': 'text/html' } });
+  };
+  const result = await checkPublicPages(origin, fetchPage);
+  assert.deepEqual(result.map(r => r.ok), [true, true, true]);
+  for (const entry of result) assert.deepEqual(Object.keys(entry), ['path', 'ok', 'ms']);
+  const invalid = await checkPublicPages(origin, async url => {
+    if (url.pathname === '/healthz') throw new Error('offline');
+    if (url.pathname === '/booking') return new Response(' '.repeat(65537), { headers: { 'Content-Type': 'text/html' } });
+    return Response.json({ workshops: [] });
+  });
+  assert.deepEqual(invalid.map(r => r.ok), [false, false, false]);
+});

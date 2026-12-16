@@ -1,13 +1,14 @@
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { TextDecoder } from 'node:util';
+import { checkApiQuery, readJson, RequestError } from './api-input.js';
+import { startMonitoring } from './monitor.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, holdStorageLease, openVisitorStore, listBookings, openDatabase, releaseContact, statuses } from './db.js';
 import { loadRecipient } from './contacts.js';
 import { adminEnrollmentReady, confirmAdminAction, changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
   otpFormat, readAdminName, recoveryFormat, reserveLoginAttempt, usernameFormat } from './auth.js';
-import { createBookingLimiter, createConnectionLimiter, createRateLimiter, networkKey } from './limits.js';
+import { createBookingLimiter, createConcurrencyLimiter, createRateLimiter, networkKey } from './limits.js';
 import { scopedRef, sessionKey } from './secrets.js';
 import { adminClientAllowed, loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
@@ -29,8 +30,6 @@ const visitors = openVisitorStore(config.dataDir, vault);
 // Form retries survive restarts. Administrative sessions do not.
 const formKey = sessionKey(otpKey);
 const sessionIntegrityKey = randomBytes(32);
-const limit = 4096;
-const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
 const scriptPolicy = script => [
   "default-src 'none'", `script-src '${script.integrity}'`, "style-src 'self'", "img-src 'self'", "connect-src 'self'",
   "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "worker-src 'none'",
@@ -46,21 +45,16 @@ const takePublicRequest = createRateLimiter({ interval: 10000, maxTotal: 1200, p
 const takeAdminRequest = createRateLimiter({ interval: 10000, maxTotal: 120, perNetwork: 120 });
 const takeConnection = createRateLimiter({ interval: 1000, maxTotal: 240, perNetwork: config.peerConnections });
 const takeAdminConnection = createRateLimiter({ interval: 1000, maxTotal: 120, perNetwork: config.peerConnections });
-const trackConnection = createConnectionLimiter(config.peerConnections);
-const trackAdminConnection = createConnectionLimiter(config.peerConnections);
+const trackConnection = createConcurrencyLimiter(config.peerConnections);
+const trackAdminConnection = createConcurrencyLimiter(config.peerConnections);
 const socketsWithResponse = new WeakSet();
 let verifyingPassword = false;
 const limitEvents = {};
-const requestCounts = {};
+const meter = config.production ? startMonitoring(audit) : null;
+const takeBookingWrite = createConcurrencyLimiter(4, 16);
+const takeAdminWrite = createConcurrencyLimiter(8, 8);
 let nextLoginLimitAudit = 0;
 let nextRequestErrorLog = 0;
-
-class RequestError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
 
 function send(res, status, type, body) {
   res.writeHead(status, { 'Content-Type': type });
@@ -131,43 +125,6 @@ function catalogCors(req, res) {
   res.setHeader('Access-Control-Allow-Origin', origin[0]);
 }
 
-async function readJson(req, res, allowedFields) {
-  const type = req.headers['content-type'] ?? '';
-  if (req.headersDistinct['content-type']?.length !== 1 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(type)
-    || req.headersDistinct['content-encoding']) {
-    throw new RequestError(415, 'Отправьте JSON в UTF-8.');
-  }
-  if (Number(req.headers['content-length']) > limit) throw new RequestError(413, 'Слишком большой запрос.');
-  const body = await new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on('data', chunk => {
-      if (size > limit) return;
-      size += chunk.length;
-      if (size > limit) {
-        req.pause();
-        res.setHeader('Connection', 'close');
-        reject(new RequestError(413, 'Слишком большой запрос.'));
-      } else {
-        chunks.push(chunk);
-      }
-    });
-    req.once('end', () => {
-      if (size > limit) return;
-      try {
-        const body = JSON.parse(jsonDecoder.decode(Buffer.concat(chunks)));
-        if (!body || Object.getPrototypeOf(body) !== Object.prototype) throw new Error('Expected object');
-        resolve(body);
-      } catch {
-        reject(new RequestError(400, 'Не удалось прочитать JSON.'));
-      }
-    });
-    req.once('error', reject);
-  });
-  if (Object.keys(body).some(key => !allowedFields.includes(key))) throw inputError();
-  return body;
-}
-
 function enforceQuota(res, retryAfter, message = 'Слишком много запросов. Попробуйте позже.', event = 'rate_limit') {
   if (retryAfter > 0) {
     if (config.production) countLimitEvent(event);
@@ -190,10 +147,6 @@ function countLimitEvent(event) {
 
 if (config.production) {
   setInterval(() => {
-    if (Object.keys(requestCounts).length) {
-      audit('traffic_summary', { intervalSeconds: 60, responses: { ...requestCounts } });
-      for (const status of Object.keys(requestCounts)) delete requestCounts[status];
-    }
     if (Object.keys(limitEvents).length) {
       audit('traffic_limits', { counts: { ...limitEvents } });
       for (const event of Object.keys(limitEvents)) delete limitEvents[event];
@@ -434,10 +387,8 @@ async function handle(req, res) {
   const path = rawPath.length > 1 ? rawPath.replace(/\/$/, '') : rawPath;
   const allow = routeMethods(path);
   const api = path.startsWith('/api/');
-  if (config.production) res.once('finish', () => {
-    const family = Math.trunc(res.statusCode / 100) + 'xx';
-    requestCounts[family] = (requestCounts[family] ?? 0) + 1;
-  });
+  meter?.track(res);
+  let release;
   try {
     const adminPath = path === '/admin' || path === adminScript.path || path === '/api/admin' || path.startsWith('/api/admin/');
     const privateAccess = privateListener(req);
@@ -465,6 +416,7 @@ async function handle(req, res) {
     if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
     if (path === '/api/workshops' && config.catalogOrigins.size) catalogCors(req, res);
+    if (api && allow) checkApiQuery(path, query);
     if (allow && path !== rawPath) {
       const location = new URL(requestOrigin(req));
       location.pathname = path;
@@ -472,6 +424,10 @@ async function handle(req, res) {
       return res.writeHead(308, { Location: location.href }).end();
     }
     if (allow && req.method === 'OPTIONS') return res.writeHead(204, { Allow: allow }).end();
+    if (api && allow === req.method && ['POST', 'PATCH'].includes(req.method)) {
+      release = (adminPath ? takeAdminWrite : takeBookingWrite)(ip);
+      if (!release) enforceQuota(res, 2, undefined, adminPath ? 'admin_inflight' : 'booking_inflight');
+    }
     if (adminPath && api) return await adminApi(req, res, path, query, ip);
     if (api) return await publicApi(req, res, path, ip);
     if (!['GET', 'HEAD'].includes(req.method)) {
@@ -517,6 +473,8 @@ async function handle(req, res) {
     if (api) return json(res, status, { error: message });
     if (status === 404) return html(res, status, views.notFound());
     return send(res, status, 'text/plain; charset=utf-8', message);
+  } finally {
+    release?.();
   }
 }
 

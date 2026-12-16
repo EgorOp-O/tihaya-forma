@@ -17,7 +17,7 @@ import { upgradeLegacyContacts, openVisitorStore, activeSession, changeStatus, c
   openDatabase, privateDir, purgeBookings, releaseContact, rotateDatabaseKey, saveSession, transaction } from '../src/db.js';
 import { ageArmorHeader, ageFingerprint, loadRecipient, readContact } from '../src/contacts.js';
 import { checkContactKey, decryptContact, generateHybridRecipient, generateRecipient } from '../offline/contacts.js';
-import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from '../src/limits.js';
+import { createBookingLimiter, createConcurrencyLimiter, createRateLimiter } from '../src/limits.js';
 import { adminLookup, bookingKey, passwordContext, passwordKey, seal, sessionKey, unseal } from '../src/secrets.js';
 import { appendHistory, verifyHistory } from '../src/history.js';
 
@@ -375,7 +375,7 @@ test('public request rate is bounded across clients and IPv6 addresses share the
 });
 
 test('active connections are limited per source network and a closed connection restores capacity', () => {
-  const acquire = createConnectionLimiter(2);
+  const acquire = createConcurrencyLimiter(2);
   const first = acquire('2001:db8:20:30::1');
   const second = acquire('2001:db8:20:30::2');
   assert.ok(first && second);

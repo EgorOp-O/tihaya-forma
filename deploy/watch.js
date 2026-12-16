@@ -1,6 +1,7 @@
 import { X509Certificate } from 'node:crypto';
 import { statfsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkPublicPages } from './public-check.js';
 
 const day = 86400000;
 
@@ -21,7 +22,6 @@ for (const name of ['origin.pem', 'admin.pem', 'ca.pem']) {
   check(cert.validFromDate <= new Date() && cert.validToDate.getTime() > Date.now() + 7 * day,
     'Certificate outside expected lifetime');
 }
-const origin = new URL(env.WATCH_ORIGIN);
-if (origin.protocol !== 'https:' || origin.href !== origin.origin + '/') throw new Error('Invalid public origin');
-const response = await fetch(new URL('/healthz', origin), { signal: AbortSignal.timeout(12000), redirect: 'error' });
-check(response.status === 200 && (await response.json()).status === 'ok', 'Public HTTPS unavailable');
+const pages = await checkPublicPages(new URL(env.WATCH_ORIGIN));
+console.info(JSON.stringify({ event: 'public_check', at: new Date().toISOString(), pages }));
+check(pages.every(page => page.ok), 'Public HTTPS check failed');

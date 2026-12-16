@@ -32,14 +32,20 @@ export function createBookingLimiter() {
   return createRateLimiter({ interval: 10 * 60 * 1000, maxTotal: 1024, perNetwork: 8 });
 }
 
-export function createConnectionLimiter(perNetwork) {
+export function createConcurrencyLimiter(perNetwork, maxTotal = Infinity) {
   const active = new Map();
+  let total = 0;
   return ip => {
     const key = networkKey(ip);
     const inUse = active.get(key) ?? 0;
-    if (inUse >= perNetwork) return null;
+    if (total >= maxTotal || inUse >= perNetwork) return null;
     active.set(key, inUse + 1);
+    total++;
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
+      total--;
       const count = active.get(key);
       if (count === 1) active.delete(key);
       else active.set(key, count - 1);

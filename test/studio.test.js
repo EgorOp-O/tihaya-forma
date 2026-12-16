@@ -195,6 +195,7 @@ async function bookingFlow(t, offline) {
     assert.equal((await request('/admin', { headers: { 'Sec-Fetch-Site': 'none' } })).status, 200);
     const catalog = await contractResponse(await request('/api/workshops'), 'GET', '/api/workshops', 200);
     assert.equal(catalog.workshops.length, 3);
+    await contractResponse(await request('/api/workshops?extra=yes'), 'GET', '/api/workshops', 400);
     const head = await request('/api/workshops', { method: 'HEAD' });
     assert.equal(head.status, 200);
     assert.equal(await head.text(), '');
@@ -361,6 +362,8 @@ async function bookingFlow(t, offline) {
     assert.match(csrf, /^[A-Za-z0-9_-]{43}$/);
     const antiCsrf = { Cookie, 'X-CSRF-Token': csrf };
 
+    await contractResponse(await request('/api/admin/bookings?page=1&page=2', { headers: { Cookie } }),
+      'GET', '/api/admin/bookings', 400);
     const adminBookings = await request('/api/admin/bookings?status=new', { headers: { Cookie } });
     assert.equal(adminBookings.headers.get('cache-control'), 'no-store');
     const page = await contractResponse(adminBookings, 'GET', '/api/admin/bookings', 200);
