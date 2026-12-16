@@ -28,6 +28,7 @@ function initDashboard(root) {
   const next = document.getElementById('next');
   const logout = document.getElementById('logout');
   const revoke = document.getElementById('revoke-sessions');
+  const passwordForm = document.getElementById('password-form');
   const statuses = { new: 'Новая', confirmed: 'Подтверждена', declined: 'Отклонена' };
   const date = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
   let page = 1;
@@ -60,9 +61,11 @@ function initDashboard(root) {
   }
 
   function clearPanel() {
+    // Both visibilitychange and pagehide can fire after logout removed the form.
+    if (closed) return;
     if (dialog.open) dialog.close('cancel');
     confirmation.value = '';
-    document.getElementById('password-form').reset();
+    passwordForm.reset();
     revision++;
     clearTimeout(sessionTimer);
     for (const timer of contactTimers) clearTimeout(timer);
@@ -75,8 +78,9 @@ function initDashboard(root) {
 
   function endSession() {
     if (closed) return;
-    closed = true;
     clearPanel();
+    closed = true;
+    delete root.dataset.csrf;
     root.replaceChildren();
     location.replace('/admin');
   }

@@ -126,6 +126,44 @@ test('browser forms enable submission only after their required features are ava
   assert.equal(simulate('login-form', true, true), true);
 });
 
+test('logout clears the panel before navigation and tolerates later page lifecycle events', async () => {
+  const source = readFileSync(new URL('../src/client-admin.js', import.meta.url), 'utf8');
+  const handlers = {};
+  const listen = (event, fn) => { handlers[event] = fn; };
+  const input = { value: 'sample' };
+  let attached = true;
+  let resets = 0;
+  let destination;
+  const root = {
+    dataset: { csrf: 'sample' }, querySelectorAll: () => [],
+    replaceChildren() { attached = false; },
+  };
+  const document = {
+    hidden: true, addEventListener: listen,
+    getElementById(id) {
+      if (!attached || id === 'dashboard') return null;
+      if (id === 'password-form') return { reset() { resets++; } };
+      if (id === 'action-dialog') return { querySelector: () => input };
+      if (id === 'logout') return { addEventListener: listen };
+      return { addEventListener() {}, replaceChildren() {} };
+    },
+  };
+  const context = {
+    document, window: { addEventListener: listen }, clearTimeout,
+    bindForm() {}, request: async () => {}, location: { replace(path) { destination = path; } },
+  };
+  runInNewContext(source, context);
+  context.initDashboard(root);
+  await handlers.click();
+  assert.equal(destination, '/admin');
+  assert.equal(attached, false);
+  assert.equal(input.value, '');
+  handlers.visibilitychange();
+  handlers.pagehide();
+  assert.equal(resets, 1);
+  assert.equal(root.dataset.csrf, undefined);
+});
+
 test('work limits are independent, bounded per network and release each slot only once', () => {
   const booking = createConcurrencyLimiter(1, 2);
   const admin = createConcurrencyLimiter(1, 1);
