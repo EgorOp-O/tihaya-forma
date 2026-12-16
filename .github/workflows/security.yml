@@ -90,7 +90,7 @@ jobs:
         with:
           languages: javascript-typescript
           build-mode: none
-      - uses: github/codeql-action/analyze@89716f1c7b395d312f59b6b513cd0a36c87abca5 # v4
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
 
   zap-passive:
     runs-on: ubuntu-24.04
