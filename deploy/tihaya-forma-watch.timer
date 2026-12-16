@@ -1,0 +1,7 @@
+[Unit]
+Description=Periodic application and backup checks
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=Check Tihaya Forma HTTPS, storage and backup freshness
+After=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tihaya-forma
+User=tihaya-forma
+Group=tihaya-forma
+EnvironmentFile=/etc/tihaya-forma/production.env
+EnvironmentFile=/etc/tihaya-forma/snapshot.env
+UnsetEnvironment=NODE_OPTIONS NODE_PATH OTP_ENCRYPTION_KEY OTP_ENCRYPTION_KEY_FILE TLS_KEY_FILE
+ExecStart=/usr/local/bin/node deploy/watch.js
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+TimeoutStartSec=1min
+LimitCORE=0
