@@ -16,6 +16,7 @@ import { Secret, TOTP } from 'otpauth';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { parse as parseYaml } from 'yaml';
 import { apiMethods } from '../src/api-routes.js';
+import { requestBodies } from '../src/api-input.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { existingApproval, cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
 import { openDatabase, privateDir } from '../src/db.js';
@@ -80,6 +81,24 @@ test('OpenAPI lists every HTTP API route and its primary methods', () => {
     const implemented = allow.split(', ').filter(method => method !== 'HEAD').map(method => method.toLowerCase()).sort();
     assert.deepEqual(documented, implemented, path);
   }
+});
+
+test('every JSON operation uses the fields and scalar types declared in OpenAPI', () => {
+  const expected = {};
+  for (const path of Object.values(contract.paths)) {
+    for (const operation of Object.values(path)) {
+      if (!operation.requestBody) continue;
+      const schema = operation.requestBody.content['application/json'].schema;
+      assert.equal(schema.additionalProperties, false);
+      const types = {};
+      for (const [field, property] of Object.entries(schema.properties)) {
+        const definition = property.$ref ? contract.components.schemas[property.$ref.split('/').at(-1)] : property;
+        types[field] = definition.type ?? typeof definition.const;
+      }
+      expected[operation.operationId] = { required: schema.required, types };
+    }
+  }
+  assert.deepEqual(requestBodies, expected);
 });
 
 async function availablePort() {

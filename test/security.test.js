@@ -5,6 +5,7 @@ import { createReadStream } from 'node:fs';
 import { chmod, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -484,6 +485,42 @@ test('login attempts remain limited after the database reopens', async t => {
     assert.equal(reserveLoginAttempt(second.db, 'source-a', 'user-a', start + 1000), 0);
   } finally {
     second.db.close();
+  }
+});
+
+test('visitor operations reuse startup statements and assign their own initial state', async t => {
+  const config = localConfig(await temporaryDirectory(t));
+  const { db, vault } = await openDatabase(config.dataDir, getOtpKey(config));
+  const store = openVisitorStore(config.dataDir, vault);
+  const contact = { name: "О'Брайен", email: "o'brien@example.invalid", comment: '«Глина & глазурь»\n15:00' };
+  const first = { id: '0000000000000001', workshop: 'wheel', guests: 2, ...contact };
+  const second = { ...first, id: '0000000000000002' };
+  const select = db.prepare('SELECT * FROM bookings ORDER BY id');
+  const prepare = t.mock.method(DatabaseSync.prototype, 'prepare');
+  const exec = t.mock.method(DatabaseSync.prototype, 'exec');
+  try {
+    assert.ok(store.hasWorkshop('wheel'));
+    assert.ok(store.workshops().some(row => row.slug === 'wheel'));
+    const now = Date.now();
+    assert.deepEqual(await store.book({ ...first, status: 'confirmed', createdAt: 1, version: 7 }, 'a', 'one'), { id: first.id });
+    assert.deepEqual(await store.book(second, 'a', 'one'), { id: first.id });
+    await assert.rejects(store.book(first, 'a', 'two'), /identifier already exists/);
+    assert.deepEqual(await store.book(second, 'a', 'two'), { id: second.id });
+    assert.equal(prepare.mock.callCount(), 0);
+    assert.equal(exec.mock.callCount(), 0);
+    const records = select.all();
+    assert.equal(records.length, 2);
+    for (const row of records) {
+      assert.equal(row.status, 'new');
+      assert.equal(row.version, 1);
+      assert.ok(row.created_at >= now);
+      assert.deepEqual(readContact(vault, row), contact);
+    }
+  } finally {
+    prepare.mock.restore();
+    exec.mock.restore();
+    store.close();
+    db.close();
   }
 });
 

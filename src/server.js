@@ -2,7 +2,7 @@ import { writeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { checkApiQuery, readJson, RequestError } from './api-input.js';
+import { checkApiQuery, readJson, RequestError, requestBodies } from './api-input.js';
 import { startMonitoring } from './monitor.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, holdStorageLease, openVisitorStore, listBookings, openDatabase, releaseContact, revokeSessions, statuses } from './db.js';
@@ -167,8 +167,7 @@ if (config.production) {
 function bookingFields(body) {
   const { workshop, name, email, guests, comment = '', consent, website = '' } = body;
   if (website !== '') throw inputError();
-  if (typeof workshop !== 'string' || !/^[a-z-]{1,40}$/.test(workshop)
-    || !visitors.hasWorkshop(workshop)) throw inputError('Выберите мастер-класс.');
+  if (!/^[a-z-]{1,40}$/.test(workshop)) throw inputError('Выберите мастер-класс.');
   if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 80 || /[\p{Cc}\p{Bidi_Control}]/u.test(name)) throw inputError('Укажите имя от 2 до 80 символов.');
   if (typeof email !== 'string' || email.length > 254 || !/^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/.test(email)
     || /[\p{Cc}\p{Bidi_Control}]/u.test(email)) throw inputError('Укажите действительный адрес электронной почты.');
@@ -177,6 +176,7 @@ function bookingFields(body) {
     throw inputError('Проверьте пожелания. Допустимо до 500 символов обычного текста.');
   }
   if (consent !== true) throw inputError('Подтвердите согласие на обработку данных.');
+  if (!visitors.hasWorkshop(workshop)) throw inputError('Выберите мастер-класс.');
   return { workshop, name: name.trim(), email, guests, comment: comment.trim() };
 }
 
@@ -190,7 +190,7 @@ async function publicApi(req, res, path, ip) {
     requireFormToken(req, 'booking');
     const requestRetry = takeBookingAttempt(ip);
     enforceQuota(res, requestRetry, undefined, 'booking_requests');
-    const fields = bookingFields(await readJson(req, res, ['workshop', 'name', 'email', 'guests', 'comment', 'consent', 'website']));
+    const fields = bookingFields(await readJson(req, res, requestBodies.createBooking));
     const id = randomBytes(8).toString('hex');
     const source = scopedRef(vault.trafficKey, 'booking-source', networkKey(ip));
     const retryRef = scopedRef(vault.trafficKey, 'booking-retry', JSON.stringify([req.headers['x-csrf-token'], fields]));
@@ -220,7 +220,7 @@ async function adminApi(req, res, path, query, ip) {
     if (config.production && !config.adminApproval?.pin) {
       throw new RequestError(503, 'Вход пока не подтверждён владельцем сервера.');
     }
-    const { username, password, code } = await readJson(req, res, ['username', 'password', 'code']);
+    const { username, password, code } = await readJson(req, res, requestBodies.adminLogin);
     if (typeof username !== 'string' || !usernameFormat.test(username) || typeof password !== 'string'
       || password.length < 1 || password.length > 128 || typeof code !== 'string'
       || !(otpFormat.test(code) || recoveryFormat.test(code))) throw inputError();
@@ -255,7 +255,7 @@ async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/password') {
     requireMethod(req, res, 'POST');
     requireCsrf(req, session);
-    const { password, newPassword, code } = await readJson(req, res, ['password', 'newPassword', 'code']);
+    const { password, newPassword, code } = await readJson(req, res, requestBodies.changeAdminPassword);
     if (typeof password !== 'string' || password.length < 1 || password.length > 128 ||
         typeof newPassword !== 'string' || newPassword.length < 16 || newPassword.length > 128 ||
         newPassword === password || typeof code !== 'string' || !otpFormat.test(code)) throw inputError();
@@ -287,7 +287,7 @@ async function adminApi(req, res, path, query, ip) {
     requireMethod(req, res, 'POST');
     requireCsrf(req, session);
     if (path.endsWith('/revoke')) {
-      const { code } = await readJson(req, res, ['code']);
+      const { code } = await readJson(req, res, requestBodies.revokeAdminSessions);
       if (typeof code !== 'string' || !otpFormat.test(code)) throw inputError('Нужен новый код из приложения.');
       requireConfirmation(res, revokeSessions(db, sessionIntegrityKey, session, ip, code), session);
       audit('admin_sessions_revoked', { actorRef: session.username });
@@ -314,7 +314,8 @@ async function adminApi(req, res, path, query, ip) {
   if ((parts.length === 5 || contactRequest) && parts[3] === 'bookings' && bookingId.test(parts[4])) {
     requireMethod(req, res, contactRequest ? 'POST' : 'PATCH');
     requireCsrf(req, session);
-    const { status, version, code } = await readJson(req, res, contactRequest ? ['version', 'code'] : ['status', 'version', 'code']);
+    const schema = contactRequest ? requestBodies.releaseBookingContact : requestBodies.updateBookingStatus;
+    const { status, version, code } = await readJson(req, res, schema);
     if (typeof code !== 'string' || !otpFormat.test(code)) throw inputError('Введите новый шестизначный код из приложения.');
     if ((!contactRequest && !statuses.includes(status)) || !Number.isSafeInteger(version) || version < 1) {
       throw inputError('Проверьте статус и версию заявки.');

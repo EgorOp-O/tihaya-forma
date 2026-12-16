@@ -3,6 +3,26 @@ import { TextDecoder } from 'node:util';
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const limit = 4096;
 
+function fields(required, optional = {}) {
+  return Object.freeze({
+    types: Object.freeze({ ...required, ...optional }),
+    required: Object.freeze(Object.keys(required)),
+  });
+}
+
+// Keep the runtime independent of the development-only OpenAPI parser.
+export const requestBodies = Object.freeze({
+  createBooking: fields(
+    { workshop: 'string', name: 'string', email: 'string', guests: 'integer', consent: 'boolean' },
+    { comment: 'string', website: 'string' },
+  ),
+  adminLogin: fields({ username: 'string', password: 'string', code: 'string' }),
+  changeAdminPassword: fields({ password: 'string', newPassword: 'string', code: 'string' }),
+  revokeAdminSessions: fields({ code: 'string' }),
+  releaseBookingContact: fields({ version: 'integer', code: 'string' }),
+  updateBookingStatus: fields({ status: 'string', version: 'integer', code: 'string' }),
+});
+
 export class RequestError extends Error {
   constructor(status, message) {
     super(message);
@@ -21,10 +41,17 @@ export function checkApiQuery(path, query) {
   }
 }
 
-export function decodeObject(bytes, allowedFields) {
+export function decodeObject(bytes, schema) {
   try {
     const text = decoder.decode(bytes);
-    const body = JSON.parse(text);
+    const invalid = () => new RequestError(422, 'Проверьте поля формы.');
+    const body = JSON.parse(text, (_key, value, context) => {
+      // Check the original spelling too, before accepting a rounded JS Number.
+      if (typeof value === 'number' && (!Number.isSafeInteger(value) || !/^[0-9]+$/.test(context.source))) {
+        throw invalid();
+      }
+      return value;
+    });
     if (!body || Object.getPrototypeOf(body) !== Object.prototype) throw new Error();
     // The contract only permits flat objects. In valid JSON each colon outside
     // a string is one member, including names which JSON.parse would overwrite.
@@ -38,22 +65,21 @@ export function decodeObject(bytes, allowedFields) {
     }
     const names = Object.keys(body);
     if (members !== names.length) throw new Error();
+    if (schema.required.some(name => !Object.hasOwn(body, name))) throw invalid();
     for (const name of names) {
       const value = body[name];
-      if (!allowedFields.includes(name) || typeof value === 'object'
-        || (typeof value === 'string' && !value.isWellFormed())
-        || (typeof value === 'number' && !Number.isFinite(value))) {
-        throw new RequestError(422, 'Проверьте поля формы.');
-      }
+      const type = typeof value === 'number' ? 'integer' : typeof value;
+      if (!Object.hasOwn(schema.types, name) || schema.types[name] !== type
+        || (type === 'string' && !value.isWellFormed())) throw invalid();
     }
-    return body;
+    return Object.assign(Object.create(null), body);
   } catch (error) {
     if (error instanceof RequestError) throw error;
     throw new RequestError(400, 'Не удалось прочитать JSON.');
   }
 }
 
-export async function readJson(req, res, allowedFields, timeoutMs = 8000) {
+export async function readJson(req, res, schema, timeoutMs = 8000) {
   const type = req.headers['content-type'] ?? '';
   if (req.headersDistinct['content-type']?.length !== 1 || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(type)
     || req.headersDistinct['content-encoding']) {
@@ -95,7 +121,7 @@ export async function readJson(req, res, allowedFields, timeoutMs = 8000) {
       req.once('end', onEnd);
       req.on('data', onData);
     });
-    return decodeObject(buffer.subarray(0, size), allowedFields);
+    return decodeObject(buffer.subarray(0, size), schema);
   } finally {
     buffer.fill(0);
   }

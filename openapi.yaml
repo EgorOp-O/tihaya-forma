@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: Тихая форма API
-  version: 4.0.0
+  version: 4.1.0
   description: >-
     API каталога и записи на мастер-классы. Административные операции выполняются через закрытый доступ.
     Допускаются только перечисленные параметры запроса, каждый не более одного раза.
     JSON должен быть плоским объектом без повторяющихся имён полей.
+    Передавайте guests и version целыми числами в десятичной записи без дробной части и экспоненты.
     Для операций GET также доступен HEAD. OPTIONS сообщает допустимые методы в Allow после проверки доступа.
 servers:
   - url: http://127.0.0.1:3000
@@ -230,7 +231,7 @@ paths:
               required: [version, code]
               properties:
                 code: {$ref: '#/components/schemas/ActionCode'}
-                version: {type: integer, minimum: 1}
+                version: {type: integer, minimum: 1, maximum: 9007199254740991}
       responses:
         '200':
           description: Контакты в формате contactMode из ответа списка заявок
@@ -288,7 +289,7 @@ paths:
               properties:
                 code: {$ref: '#/components/schemas/ActionCode'}
                 status: {$ref: '#/components/schemas/Status'}
-                version: {type: integer, minimum: 1, description: Версия из списка заявок}
+                version: {type: integer, minimum: 1, maximum: 9007199254740991, description: Версия из списка заявок}
       responses:
         '200':
           description: Текущее состояние заявки

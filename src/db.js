@@ -57,10 +57,18 @@ function authorizeServerSql(action, table, column, database, schemaObject) {
 const visitorTables = new Map([
   ['workshops', 'r'], ['bookings', 'ri'], ['booking_sources', 'rid'], ['booking_retries', 'rid'],
 ]);
+const visitorReadColumns = new Map([
+  ['workshops', new Set(['slug', 'title', 'description', 'duration', 'price', 'position'])],
+  ['bookings', new Set(['id', 'workshop', 'guests', 'status', 'version', 'created_at',
+    'contact_ciphertext', 'integrity_tag', 'recipient_id'])],
+  ['booking_sources', new Set(['source', 'created_at'])],
+  ['booking_retries', new Set(['ref', 'booking_id', 'expires_at'])],
+]);
 
 function authorizeVisitorSql(action, table, column, database, schemaObject) {
   if (schemaObject) return sqlite.SQLITE_DENY;
   if (action === sqlite.SQLITE_SELECT || action === sqlite.SQLITE_TRANSACTION) return sqlite.SQLITE_OK;
+  if (action === sqlite.SQLITE_READ && !visitorReadColumns.get(table)?.has(column)) return sqlite.SQLITE_DENY;
   const operation = tableActions.get(action);
   return database === 'main' && operation && visitorTables.get(table)?.includes(operation)
     ? sqlite.SQLITE_OK : sqlite.SQLITE_DENY;
@@ -74,10 +82,12 @@ export function openVisitorStore(dataDir, vault) {
     connection.exec('PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY');
     connection.setAuthorizer(authorizeVisitorSql);
     const lookup = connection.prepare('SELECT 1 FROM workshops WHERE slug = ?');
+    const catalog = connection.prepare(catalogSql);
+    const write = preparePublicWriter(connection);
     return Object.freeze({
-      workshops: () => listWorkshops(connection),
+      workshops: () => catalog.all(),
       hasWorkshop: slug => Boolean(lookup.get(slug)),
-      book: (fields, source, retry) => insertPublicBooking(connection, vault, fields, Date.now(), source, retry),
+      book: (fields, source, retry) => write(vault, fields, Date.now(), source, retry),
       close: () => connection.close(),
     });
   } catch (error) {
@@ -505,9 +515,7 @@ export function transaction(db, operation) {
   }
 }
 
-export function listWorkshops(db) {
-  return db.prepare('SELECT slug, title, description, duration, price FROM workshops ORDER BY position').all();
-}
+const catalogSql = 'SELECT slug, title, description, duration, price FROM workshops ORDER BY position';
 
 export function purgeBookings(db, vault, before) {
   return transaction(db, () => {
@@ -535,47 +543,84 @@ export function exportBookings(db, vault) {
   }
 }
 
+const insertSql = `INSERT INTO bookings (id, workshop, guests, contact_ciphertext, status, created_at, integrity_tag, recipient_id)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`;
+
 export function insertBooking(db, vault, booking) {
+  return saveBooking(db.prepare(insertSql), vault, booking);
+}
+
+function saveBooking(statement, vault, booking) {
   const { id, workshop, guests, status = 'new', createdAt = Date.now() } = booking;
   const contactCiphertext = storeContact(vault, booking);
   const recipientId = vault.recipient?.id ?? null;
   const tag = bookingTag(vault, { id, workshop, guests, status, version: 1, created_at: createdAt,
     contact_ciphertext: contactCiphertext, recipient_id: recipientId });
-  return db.prepare(`INSERT INTO bookings (id, workshop, guests, contact_ciphertext, status, created_at, integrity_tag, recipient_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`).run(id, workshop, guests, contactCiphertext, status, createdAt, tag, recipientId).changes;
+  return statement.run(id, workshop, guests, contactCiphertext, status, createdAt, tag, recipientId).changes;
 }
 
-export async function insertPublicBooking(db, vault, booking, now = Date.now(), source = null, retryRef = null) {
-  const envelope = vault.recipient ? await encryptForRecipient(vault.recipient, booking) : null;
-  return transaction(db, () => {
+// Prepare every public operation before serving HTTP. Only bind data after that.
+function preparePublicWriter(db) {
+  const begin = db.prepare('BEGIN IMMEDIATE');
+  const commit = db.prepare('COMMIT');
+  const rollback = db.prepare('ROLLBACK');
+  const expireRetries = db.prepare('DELETE FROM booking_retries WHERE expires_at <= ?');
+  const lookup = db.prepare(`SELECT b.id, b.workshop, b.guests, b.status, b.version, b.created_at,
+    b.contact_ciphertext, b.integrity_tag, b.recipient_id
+    FROM booking_retries r JOIN bookings b ON b.id = r.booking_id WHERE r.ref = ?`);
+  const readBudget = db.prepare(`SELECT created_at FROM bookings WHERE created_at > ?
+    ORDER BY created_at DESC LIMIT 1 OFFSET ?`);
+  const expireSources = db.prepare('DELETE FROM booking_sources WHERE created_at <= ?');
+  const readSource = db.prepare(`SELECT created_at FROM booking_sources WHERE source = ?
+    ORDER BY created_at DESC LIMIT 1 OFFSET 119`);
+  const insert = db.prepare(insertSql);
+  const addSource = db.prepare('INSERT INTO booking_sources (source, created_at) VALUES (?, ?)');
+  const addRetry = db.prepare('INSERT INTO booking_retries (ref, booking_id, expires_at) VALUES (?, ?, ?)');
+
+  function record(vault, booking, now, source, retryRef) {
     if (retryRef) {
-      db.prepare('DELETE FROM booking_retries WHERE expires_at <= ?').run(now);
-      const previous = db.prepare(`SELECT b.* FROM booking_retries r JOIN bookings b ON b.id = r.booking_id
-        WHERE r.ref = ?`).get(retryRef);
+      expireRetries.run(now);
+      const previous = lookup.get(retryRef);
       if (previous) {
         verifyBooking(vault, previous);
         return { id: previous.id };
       }
     }
-    const readBudget = db.prepare(`SELECT created_at FROM bookings WHERE created_at > ?
-      ORDER BY created_at DESC LIMIT 1 OFFSET ?`);
     const shortWindow = 10 * 60 * 1000;
     const dailyWindow = 24 * 60 * 60 * 1000;
     const short = readBudget.get(now - shortWindow, 159);
     const daily = readBudget.get(now - dailyWindow, 999);
-    db.prepare('DELETE FROM booking_sources WHERE created_at <= ?').run(now - dailyWindow);
-    const sourceDaily = source && db.prepare(`SELECT created_at FROM booking_sources WHERE source = ?
-      ORDER BY created_at DESC LIMIT 1 OFFSET 119`).get(source);
+    expireSources.run(now - dailyWindow);
+    const sourceDaily = source && readSource.get(source);
     if (short || daily || sourceDaily) {
       const until = Math.max(short ? short.created_at + shortWindow : 0, daily ? daily.created_at + dailyWindow : 0,
         sourceDaily ? sourceDaily.created_at + dailyWindow : 0);
       return { retryAfter: Math.ceil((until - now) / 1000) };
     }
-    if (!insertBooking(db, vault, { ...booking, envelope, createdAt: now })) throw new Error('Booking identifier already exists');
-    if (source) db.prepare('INSERT INTO booking_sources (source, created_at) VALUES (?, ?)').run(source, now);
-    if (retryRef) db.prepare('INSERT INTO booking_retries VALUES (?, ?, ?)').run(retryRef, booking.id, now + 3600000);
+    if (!saveBooking(insert, vault, booking)) throw new Error('Booking identifier already exists');
+    if (source) addSource.run(source, now);
+    if (retryRef) addRetry.run(retryRef, booking.id, now + 3600000);
     return { id: booking.id };
-  });
+  }
+
+  return async (vault, { id, workshop, guests, name, email, comment }, now, source, retryRef) => {
+    const booking = { id, workshop, guests, name, email, comment, createdAt: now, status: 'new' };
+    if (vault.recipient) booking.envelope = await encryptForRecipient(vault.recipient, booking);
+    // Keep the entire transaction synchronous even when two encryptions finish together.
+    begin.run();
+    try {
+      const result = record(vault, booking, now, source, retryRef);
+      commit.run();
+      return result;
+    } catch (error) {
+      if (db.isTransaction) rollback.run();
+      throw error;
+    }
+  };
+}
+
+export async function insertPublicBooking(db, vault, booking, now = Date.now(), source = null, retryRef = null) {
+  return preparePublicWriter(db)(vault, booking, now, source, retryRef);
 }
 
 export function saveSession(db, key, session, now = Date.now()) {

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { checkApiQuery, decodeObject, readJson } from '../src/api-input.js';
+import { checkApiQuery, decodeObject, readJson, requestBodies } from '../src/api-input.js';
 import { createConcurrencyLimiter } from '../src/limits.js';
 import { createTrafficMeter } from '../src/monitor.js';
 import { checkPublicPages } from '../deploy/public-check.js';
@@ -49,9 +49,12 @@ test('work limits are independent, bounded per network and release each slot onl
 });
 
 test('flat input accepts punctuation and distinct keys, rejects ambiguous fields and parameters', () => {
-  const decode = json => decodeObject(Buffer.from(json), ['name', 'comment']);
+  const shape = { types: { name: 'string', comment: 'string' }, required: [] };
+  const decode = json => decodeObject(Buffer.from(json), shape);
   const item = { name: 'Тест', comment: 'Время: 15:00, "цитата": \\ и 🏺' };
-  assert.deepEqual(decode(JSON.stringify(item)), item);
+  const result = decode(JSON.stringify(item));
+  assert.equal(Object.getPrototypeOf(result), null);
+  assert.deepEqual({ ...result }, item);
   assert.throws(() => decode('{"name":"A","n\\u0061me":"B"}'), { status: 400 });
   assert.throws(() => decode('{"name":"\\ud800"}'), { status: 422 });
   assert.throws(() => decode('{"comment":[]}'), { status: 422 });
@@ -62,19 +65,43 @@ test('flat input accepts punctuation and distinct keys, rejects ambiguous fields
   }
 });
 
+test('JSON operations require exact scalar fields and unambiguous integer values', () => {
+  for (const shape of Object.values(requestBodies)) {
+    const body = Object.fromEntries(Object.entries(shape.types).map(([field, type]) =>
+      [field, { string: 'example', integer: 1, boolean: true }[type]]));
+    const decode = value => decodeObject(Buffer.from(JSON.stringify(value)), shape);
+    assert.deepEqual({ ...decode(body) }, body);
+    assert.throws(() => decode({ ...body, other: 'value' }), { status: 422 });
+    for (const key of Object.keys(body)) {
+      const { [key]: value, ...rest } = body;
+      if (shape.required.includes(key)) assert.throws(() => decode(rest), { status: 422 });
+      else assert.deepEqual({ ...decode(rest) }, rest);
+      for (const wrong of [null, [], {}, typeof value === 'string' ? 1 : '1']) {
+        assert.throws(() => decode({ ...body, [key]: wrong }), { status: 422 });
+      }
+    }
+  }
+  const read = number => decodeObject(Buffer.from(`{"version":${number},"code":"123456"}`), requestBodies.releaseBookingContact);
+  assert.equal(read('9007199254740991').version, Number.MAX_SAFE_INTEGER);
+  for (const value of ['9007199254740992', '1.0000000000000001', '1.5', '1e0']) {
+    assert.throws(() => read(value), { status: 422 });
+  }
+});
+
 test('body reads are bounded and release listeners after completion, cancellation and timeout', async () => {
   function fixture() {
     const req = new PassThrough();
     req.headers = { 'content-type': 'application/json' };
     req.headersDistinct = { 'content-type': ['application/json'] };
     const headers = {};
-    const result = readJson(req, { setHeader: (k, v) => { headers[k] = v; } }, ['name'], 50);
+    const result = readJson(req, { setHeader: (k, v) => { headers[k] = v; } },
+      { types: { name: 'string' }, required: ['name'] }, 50);
     return { req, headers, result };
   }
   const complete = fixture();
   complete.req.write('{"na');
   complete.req.end('me":"Test"}');
-  assert.deepEqual(await complete.result, { name: 'Test' });
+  assert.deepEqual({ ...await complete.result }, { name: 'Test' });
   const cancelled = fixture();
   cancelled.req.destroy();
   await assert.rejects(cancelled.result, { status: 400 });
