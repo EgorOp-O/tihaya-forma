@@ -30,7 +30,9 @@ export class RequestError extends Error {
   }
 }
 
-export function checkApiQuery(path, query) {
+export function checkApiQuery(path, query, raw = query.toString()) {
+  // All supported query parameters are plain ASCII names, slugs or numbers.
+  if (raw !== query.toString()) throw new RequestError(400, 'Проверьте параметры запроса.');
   const seen = new Set();
   for (const [name, value] of query) {
     if (path !== '/api/admin/bookings' || !['page', 'status'].includes(name)
@@ -38,6 +40,22 @@ export function checkApiQuery(path, query) {
       throw new RequestError(400, 'Проверьте параметры запроса.');
     }
     seen.add(name);
+  }
+}
+
+export function checkRouteInput(path, query, raw, headers) {
+  if (path.startsWith('/api/') || path === '/healthz' || path === '/admin' || path.startsWith('/admin/')) {
+    checkApiQuery(path, query, raw);
+  }
+  if (path === '/booking' && query.has('workshop')) {
+    const values = query.getAll('workshop');
+    if (values.length !== 1 || !/^[a-z-]{1,40}$/.test(values[0])) {
+      throw new RequestError(400, 'Проверьте выбранный мастер-класс.');
+    }
+  }
+  if (['x-http-method-override', 'x-method-override', 'x-http-method', 'x-original-url', 'x-rewrite-url']
+    .some(field => Object.hasOwn(headers, field))) {
+    throw new RequestError(400, 'Используйте метод и адрес из строки запроса.');
   }
 }
 

@@ -2,7 +2,7 @@ import { writeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { checkApiQuery, readJson, RequestError, requestBodies } from './api-input.js';
+import { checkRouteInput, readJson, RequestError, requestBodies } from './api-input.js';
 import { startMonitoring } from './monitor.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, holdStorageLease, openVisitorStore, listBookings, openDatabase, releaseContact, revokeSessions, statuses } from './db.js';
@@ -13,9 +13,9 @@ import { createBookingLimiter, createConcurrencyLimiter, createRateLimiter, netw
 import { scopedRef, sessionKey } from './secrets.js';
 import { adminClientAllowed, loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
-import { apiFetchAllowed, resolveApiRoute } from './api-routes.js';
+import { adminResource, apiFetchAllowed, canonicalPath, resolveApiRoute } from './api-routes.js';
 import { responseBody } from './api-output.js';
-import { assets, appScript, adminScript } from './assets.js';
+import { assets, appScript, adminScript, stylesheet } from './assets.js';
 import * as views from './views.js';
 
 // Terminate after a fatal failure. Never include request data or arbitrary exception messages.
@@ -35,7 +35,7 @@ const adminTls = config.production ? loadTls(config, Date.now(), true) : null;
 const otpKey = getOtpKey(config);
 const { db, vault } = await openDatabase(config.dataDir, otpKey, {
   server: true, recipient: loadRecipient(config),
-  confirmAction: (connection, session, code) => confirmAdminAction(connection, otpKey, session, code),
+  confirmAction: (connection, session, code) => confirmAdminAction(connection, otpKey, session, code, Date.now(), config.adminApproval),
 });
 const visitors = openVisitorStore(config.dataDir, vault);
 const offlineContacts = config.production || Boolean(vault.recipient);
@@ -46,11 +46,12 @@ const scriptPolicy = script => [
   "default-src 'none'", `script-src '${script.integrity}'`, "style-src 'self'", "img-src 'self'", "connect-src 'self'",
   "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "worker-src 'none'",
   "object-src 'none'", "frame-src 'none'", "media-src 'none'", "manifest-src 'self'",
+  "script-src-attr 'none'", "style-src-attr 'none'",
   "require-trusted-types-for 'script'", "trusted-types 'none'",
 ].join('; ');
 const csp = scriptPolicy(appScript);
 const privateCsp = scriptPolicy(adminScript);
-const panelAssets = new Set([adminScript.path, '/assets/style.css', '/assets/favicon.png', '/favicon.ico']);
+const panelAssets = new Set([adminScript.path, stylesheet.path, '/assets/style.css', '/assets/favicon.png', '/favicon.ico']);
 const takeBookingAttempt = createBookingLimiter();
 const takePublicRequest = createRateLimiter({ interval: 10000, maxTotal: 1200, perNetwork: 120 });
 const takeAdminRequest = createRateLimiter({ interval: 10000, maxTotal: 120, perNetwork: 120 });
@@ -253,7 +254,7 @@ async function adminApi(req, res, { operation, id, method }, query, ip) {
       verifyingPassword = false;
     }
   }
-  const session = currentSession(db, sessionIntegrityKey, config, req, ip);
+  const session = currentSession(db, sessionIntegrityKey, config, req, ip, otpKey);
   if (!session) throw new RequestError(401, 'Войдите в панель администратора.');
   if (method !== 'GET') requireCsrf(req, session);
   if (operation === 'changeAdminPassword') {
@@ -271,7 +272,7 @@ async function adminApi(req, res, { operation, id, method }, query, ip) {
     enforceQuota(res, reserveLoginAttempt(db, source, ref), undefined, 'admin_password');
     verifyingPassword = true;
     try {
-      if (!(await changeAdminPassword(db, otpKey, sessionIntegrityKey, session, ip, { password, newPassword, code }))) {
+      if (!(await changeAdminPassword(db, otpKey, sessionIntegrityKey, session, ip, { password, newPassword, code }, config.adminApproval))) {
         audit('admin_password_change_failed', { usernameRef: ref });
         throw new RequestError(403, 'Проверьте текущий пароль и новый код из приложения.');
       }
@@ -362,7 +363,8 @@ function publicUtility(res, path) {
 }
 
 function sendAsset(req, res, asset) {
-  res.setHeader('Cache-Control', asset.type.startsWith('image/') ? 'public, max-age=3600' : 'no-cache');
+  res.setHeader('Cache-Control', asset.versioned ? 'public, max-age=86400, immutable, no-transform'
+    : asset.type.startsWith('image/') ? 'public, max-age=3600' : 'no-cache');
   res.setHeader('ETag', asset.etag);
   res.setHeader('Last-Modified', new Date(asset.modified).toUTCString());
   const etags = req.headers['if-none-match'];
@@ -398,14 +400,14 @@ async function handle(req, res) {
   const target = req.url ?? '';
   const index = target.indexOf('?');
   const rawPath = index < 0 ? target : target.slice(0, index);
-  const path = rawPath.length > 1 ? rawPath.replace(/\/$/, '') : rawPath;
-  const route = resolveApiRoute(path);
+  const path = target.length <= 2048 ? canonicalPath(rawPath) : null;
+  const route = path && resolveApiRoute(path);
   const allow = route?.allow ?? pageMethods(path);
-  const api = path.startsWith('/api/');
+  const api = rawPath.startsWith('/api/');
   meter?.track(res);
   let release;
   try {
-    const adminPath = path === '/admin' || path === adminScript.path || path === '/api/admin' || path.startsWith('/api/admin/');
+    const adminPath = adminResource(rawPath);
     const privateAccess = privateListener(req);
     const ip = clientIdentity(config, req, privateAccess);
     if (!ip) throw new RequestError(adminPath ? 404 : 403, 'Доступ запрещён.');
@@ -418,9 +420,7 @@ async function handle(req, res) {
       enforceQuota(res, retryAfter, undefined, allowedAdmin ? 'admin_requests' : 'public_requests');
     }
     if (req.headersDistinct.host?.length !== 1 || req.headers.host !== requestOrigin(req).host) throw new RequestError(421, 'Адрес сервера не совпадает.');
-    if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(rawPath) || rawPath.startsWith('//')
-      || /[^\x21-\x7e]/.test(target)) throw new RequestError(404, 'Ресурс не найден.');
-    const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
+    if (!path || target.includes('#') || /[^\x21-\x7e]/.test(target)) throw new RequestError(404, 'Ресурс не найден.');
     if ((adminPath || privateAccess) && !allowedAdmin) {
       throw new RequestError(404, 'Ресурс не найден.');
     }
@@ -432,7 +432,9 @@ async function handle(req, res) {
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
     if (path === '/api/workshops' && config.catalogOrigins.size) catalogCors(req, res);
     if (api && !route) throw new RequestError(404, 'Ресурс не найден.');
-    if (api) checkApiQuery(path, query);
+    const rawQuery = index < 0 ? '' : target.slice(index + 1);
+    const query = new URLSearchParams(rawQuery);
+    checkRouteInput(path, query, rawQuery, req.headersDistinct);
     if (api && req.method !== 'OPTIONS') {
       requireMethod(req, res, route.method);
       if (route.operation !== 'listWorkshops' && !apiFetchAllowed(req.headersDistinct)) {
@@ -462,7 +464,7 @@ async function handle(req, res) {
       throw new RequestError(405, 'Метод не поддерживается.');
     }
     if (path === '/admin') {
-      const session = currentSession(db, sessionIntegrityKey, config, req, ip);
+      const session = currentSession(db, sessionIntegrityKey, config, req, ip, otpKey);
       const csrf = session ? null : issueFormToken(formKey, config, req, res, 'login');
       return html(res, 200, views.admin(session, csrf));
     }
@@ -497,7 +499,7 @@ async function handle(req, res) {
     if (unavailable) res.setHeader('Retry-After', sqliteCode === 13 ? '60' : '1');
     const message = error instanceof RequestError ? error.message : unavailable ? 'Хранилище временно недоступно. Попробуйте позже.' : 'Внутренняя ошибка сервера.';
     if (!req.complete) res.setHeader('Connection', 'close');
-    if (api) return json(res, status, { error: message });
+    if (api || path === '/healthz') return json(res, status, { error: message });
     if (status === 404) return html(res, status, views.notFound());
     return send(res, status, 'text/plain; charset=utf-8', message);
   } finally {

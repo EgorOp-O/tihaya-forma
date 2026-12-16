@@ -1,31 +1,49 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { readSingleFile } from './files.js';
+
+function source(file, maxBytes = 512 * 1024) {
+  return readSingleFile(fileURLToPath(new URL(file, import.meta.url)), maxBytes);
+}
 
 export const assets = new Map([
   ['style.css', 'text/css; charset=utf-8'],
   ['favicon.png', 'image/png'], ['hero.webp', 'image/webp'], ['wheel.webp', 'image/webp'],
   ['handbuilding.webp', 'image/webp'], ['glazing.webp', 'image/webp'],
 ].map(([file, type]) => {
-  const url = new URL(`../public/${file}`, import.meta.url);
-  const body = readFileSync(url);
+  const { body, modified } = source(`../public/${file}`, 4 * 1024 * 1024);
   return [`/assets/${file}`, {
     type, body, etag: `"${createHash('sha256').update(body).digest('base64url')}"`,
-    modified: Math.floor(statSync(url).mtimeMs / 1000) * 1000,
+    modified,
   }];
 }));
 assets.set('/favicon.ico', assets.get('/assets/favicon.png'));
 
-// Assemble two self-contained scripts so that each page can pin a single hash.
-function script(path, entry) {
-  const sources = ['./client-common.js', entry].map(file => new URL(file, import.meta.url));
-  const body = Buffer.concat(sources.map(url => readFileSync(url)));
-  const digest = createHash('sha384').update(body).digest('base64');
-  assets.set(path, {
-    type: 'text/javascript; charset=utf-8', body, etag: `"${digest}"`,
-    modified: Math.floor(Math.max(...sources.map(url => statSync(url).mtimeMs)) / 1000) * 1000,
-  });
-  return { path, integrity: 'sha384-' + digest };
+// Keep the short aliases for old links. Documents use content-specific paths
+// so the CDN cannot return a previous release under the new integrity hash.
+function reference(path, versioned) {
+  const asset = assets.get(path);
+  const digest = createHash('sha384').update(asset.body).digest();
+  if (versioned) {
+    const dot = path.lastIndexOf('.');
+    path = path.slice(0, dot) + '.' + digest.toString('hex').slice(0, 32) + path.slice(dot);
+    assets.set(path, { ...asset, versioned: true });
+  }
+  return Object.freeze({ path, integrity: 'sha384-' + digest.toString('base64') });
 }
 
-export const appScript = script('/assets/app.js', '../public/app.js');
-export const adminScript = script('/admin/client.js', './client-admin.js');
+export const stylesheet = reference('/assets/style.css', true);
+
+// Assemble two self-contained scripts so that each page can pin a single hash.
+function script(path, entry, versioned) {
+  const sources = [source('./client-common.js'), source(entry)];
+  const body = Buffer.concat(sources.map(file => file.body));
+  assets.set(path, {
+    type: 'text/javascript; charset=utf-8', body, etag: `"${createHash('sha256').update(body).digest('base64url')}"`,
+    modified: Math.max(...sources.map(file => file.modified)),
+  });
+  return reference(path, versioned);
+}
+
+export const appScript = script('/assets/app.js', '../public/app.js', true);
+export const adminScript = script('/admin/client.js', './client-admin.js', false);

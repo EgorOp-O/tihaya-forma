@@ -167,6 +167,9 @@ export function loadConfig(env = process.env) {
   if (production && (!isAbsolute(adminTlsCert ?? '') || !isAbsolute(adminTlsKey ?? ''))) {
     throw new Error('Укажите абсолютные пути TLS для закрытого входа.');
   }
+  if (production) {
+    for (const file of new Set([env.TLS_CERT_FILE, tlsKey, adminTlsCert, adminTlsKey])) assertPrivateLocation(file);
+  }
   return Object.freeze({ production, origin, adminOrigin, adminPort, adminIp, adminApproval, adminAddressAllowed, trustedProxy, adminCa, adminCertFingerprint, bind, dataDir,
     securityContact, hstsPreload: env.HSTS_PRELOAD === '1', catalogOrigins,
     port, adminTlsCert, adminTlsKey,

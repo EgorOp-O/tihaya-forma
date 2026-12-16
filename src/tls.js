@@ -1,5 +1,6 @@
 import { createPrivateKey, X509Certificate } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
+import { readSingleFile } from './files.js';
 import { isIP } from 'node:net';
 import { assertPrivateLocation } from './config.js';
 import { privateFile } from './db.js';
@@ -12,18 +13,23 @@ const ciphers = [
   'ECDHE-ECDSA-CHACHA20-POLY1305', 'ECDHE-RSA-CHACHA20-POLY1305',
 ].join(':');
 
+function readCertificate(path) {
+  const resolved = realpathSync(path);
+  assertPrivateLocation(resolved);
+  return readSingleFile(resolved, 256 * 1024).body;
+}
+
 export function loadTls(config, now = Date.now(), admin = false) {
   const tlsKey = admin ? config.adminTlsKey : config.tlsKey;
   let key;
   if (config.protectedCredentials) {
     key = readServiceCredential(tlsKey);
   } else {
-    const keyPath = realpathSync(tlsKey);
-    assertPrivateLocation(keyPath);
-    privateFile(keyPath);
-    key = readFileSync(keyPath);
+    assertPrivateLocation(tlsKey);
+    privateFile(tlsKey);
+    key = readSingleFile(tlsKey, 64 * 1024).body;
   }
-  const cert = readFileSync(admin ? config.adminTlsCert : config.tlsCert);
+  const cert = readCertificate(admin ? config.adminTlsCert : config.tlsCert);
   const leaf = new X509Certificate(cert);
   if (!(leaf.validFromDate.getTime() <= now && now < leaf.validToDate.getTime())) {
     throw new Error('Проверьте срок действия TLS-сертификата и системное время.');
@@ -35,7 +41,7 @@ export function loadTls(config, now = Date.now(), admin = false) {
   const options = { cert, key, minVersion: admin ? 'TLSv1.3' : 'TLSv1.2', ciphers };
   if (admin) {
     assertPrivateLocation(config.adminCa);
-    const ca = readFileSync(config.adminCa);
+    const ca = readCertificate(config.adminCa);
     if (!new X509Certificate(ca).ca) throw new Error('Для ADMIN_TLS_CA_FILE нужен сертификат центра сертификации.');
     Object.assign(options, { ca, requestCert: true, rejectUnauthorized: true });
   }

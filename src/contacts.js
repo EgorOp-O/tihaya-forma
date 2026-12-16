@@ -1,5 +1,5 @@
 import { createHash, createHmac, createPublicKey, hkdfSync, timingSafeEqual } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { readSingleFile } from './files.js';
 import { armor, Encrypter } from 'age-encryption';
 import { CompactEncrypt, decodeProtectedHeader } from 'jose';
 import { assertPrivateLocation } from './config.js';
@@ -22,9 +22,7 @@ export function loadRecipient(config) {
     return null;
   }
   assertPrivateLocation(path);
-  const info = lstatSync(path);
-  if (!info.isFile() || info.size > 4096) throw new Error('Проверьте файл открытого ключа для заявок.');
-  const encoded = readFileSync(path, 'utf8').trim();
+  const encoded = readSingleFile(path, 4096).body.toString('utf8').trim();
   if (encoded.startsWith('age1pq1')) {
     const id = ageFingerprint(encoded);
     if (id !== config.contactsFingerprint) throw new Error('Проверьте отпечаток открытого ключа для заявок.');

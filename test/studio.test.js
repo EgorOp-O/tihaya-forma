@@ -16,6 +16,7 @@ import { Secret, TOTP } from 'otpauth';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { parse as parseYaml } from 'yaml';
 import { apiMethods, resolveApiRoute } from '../src/api-routes.js';
+import { appScript, stylesheet } from '../src/assets.js';
 import { requestBodies } from '../src/api-input.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from '../src/config.js';
 import { existingApproval, cookie, getOtpKey, provisionAdmin } from '../src/auth.js';
@@ -129,6 +130,11 @@ test('admin IP is an exact canonical address and production rejects unsafe confi
   assert.throws(() => loadConfig({ ...production, ADMIN_IP: '::ffff:127.0.0.1' }));
   const config = loadConfig({ ...production, ADMIN_IP: '203.0.113.2' });
   assert.equal(config.adminIp, '203.0.113.2');
+  for (const name of ['TLS_CERT_FILE', 'TLS_KEY_FILE', 'ADMIN_TLS_CERT_FILE', 'ADMIN_TLS_KEY_FILE']) {
+    assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2',
+      ADMIN_TLS_CERT_FILE: production.TLS_CERT_FILE, ADMIN_TLS_KEY_FILE: production.TLS_KEY_FILE,
+      [name]: resolve('src', 'fixture.pem') }), /вне репозитория/);
+  }
   for (const value of ['*', 'null', 'https://catalog.example.com/catalog', 'http://catalog.example.com']) {
     assert.throws(() => loadConfig({ ...production, ADMIN_IP: '203.0.113.2', CATALOG_CORS_ORIGINS: value }),
       /CATALOG_CORS_ORIGINS/);
@@ -196,24 +202,32 @@ async function bookingFlow(t, offline) {
       headers: { Origin: origin, 'Content-Type': 'application/json', ...headers } });
 
     const scripts = new Map();
-    for (const src of ['/assets/app.js', '/admin/client.js']) {
+    for (const src of ['/assets/app.js', appScript.path, '/admin/client.js']) {
       const script = await request(src);
       assert.equal(script.status, 200);
       const body = await script.text();
       assert.equal(body.includes('/api/admin/login'), src === '/admin/client.js');
       scripts.set(src, `sha384-${createHash('sha384').update(body).digest('base64')}`);
     }
+    assert.equal(scripts.get('/assets/app.js'), scripts.get(appScript.path));
+    const styleResponse = await request(stylesheet.path);
+    assert.match(styleResponse.headers.get('cache-control'), /immutable/);
+    const css = await styleResponse.arrayBuffer();
+    const styleHash = 'sha384-' + createHash('sha384').update(Buffer.from(css)).digest('base64');
     for (const path of ['/', '/workshops', '/studio', '/booking', '/privacy', '/admin']) {
       const response = await request(path);
       assert.equal(response.status, 200, path);
-      const src = path === '/admin' ? '/admin/client.js' : '/assets/app.js';
+      const src = path === '/admin' ? '/admin/client.js' : appScript.path;
       const hash = scripts.get(src);
       const policy = response.headers.get('content-security-policy');
       assert.equal(policy.split('; ').find(directive => directive.startsWith('script-src ')), `script-src '${hash}'`);
       assert.match(policy, /frame-ancestors 'none'/);
+      assert.match(policy, /script-src-attr 'none'/);
+      assert.match(policy, /style-src-attr 'none'/);
       assert.match(policy, /require-trusted-types-for 'script'/);
       assert.match(policy, /trusted-types 'none'/);
       const page = await response.text();
+      assert.ok(page.includes(`<link rel="stylesheet" href="${stylesheet.path}" integrity="${styleHash}">`));
       assert.match(page, /<html lang="ru">/);
       if (path === '/privacy') {
         assert.match(page, /заявки старше 90 дней вместе с историей статусов/);
@@ -259,6 +273,7 @@ async function bookingFlow(t, offline) {
       for (const response of denied) assert.equal(response.headers.has('access-control-allow-origin'), false);
     }
     assert.deepEqual(await contractResponse(await request('/healthz'), 'GET', '/healthz', 200), { status: 'ok' });
+    await contractResponse(await request('/healthz?format=html'), 'GET', '/healthz', 400);
     assert.match(await (await request('/.well-known/security.txt')).text(), /Contact: https:/);
     assert.equal((await request('/booking/?workshop=wheel', { redirect: 'manual' })).headers.get('location'), origin + '/booking?workshop=wheel');
     const icon = await request('/favicon.ico');
@@ -715,6 +730,7 @@ test('production HTTPS exposes public pages and closes admin routes without priv
     assert.equal(loginPage.status, 200);
     assert.equal((await request('/admin/client.js', client)).status, 200);
     assert.equal((await request('/assets/style.css', client)).status, 200);
+    assert.equal((await request(stylesheet.path, client)).status, 200);
     assert.equal((await request('/booking', client)).status, 404);
     assert.equal((await request('/admin/client.js')).status, 404);
     assert.equal((await request('/api/admin/bookings', client)).status, 401);

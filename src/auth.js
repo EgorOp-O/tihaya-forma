@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readSingleFile } from './files.js';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
@@ -62,7 +63,7 @@ function encodeLocalKey(key) {
 }
 
 function readLocalKey(path) {
-  const stored = readFileSync(path);
+  const stored = readSingleFile(path, 64 * 1024).body;
   if (process.platform === 'win32') {
     if (stored.subarray(0, dpapiHeader.length).equals(dpapiHeader)) {
       return windowsProtect(stored.subarray(dpapiHeader.length), 'unprotect');
@@ -81,20 +82,21 @@ function readLocalKey(path) {
   return stored;
 }
 
+function readStorageKey(path, managed) {
+  if (!managed) privateFile(path);
+  const bytes = managed ? readServiceCredential(path) : readSingleFile(path, 128).body;
+  try {
+    const encoded = bytes.toString('utf8');
+    if (!/^[a-f0-9]{64}(?:\r?\n)?$/i.test(encoded)) throw new Error('В файле ключа ожидаются 64 hex-символа.');
+    return Buffer.from(encoded.trim(), 'hex');
+  } finally { bytes.fill(0); }
+}
+
 export function getOtpKey(config) {
   if (config.otpKey) return config.otpKey;
   if (config.production) {
     validateStoragePath(config);
-    let encoded;
-    if (config.protectedCredentials) {
-      encoded = readServiceCredential(config.otpKeyFile).toString('utf8');
-    } else {
-      const path = realpathSync(config.otpKeyFile);
-      privateFile(path);
-      encoded = readFileSync(path, 'utf8');
-    }
-    if (!/^[a-f0-9]{64}(?:\r?\n)?$/i.test(encoded)) throw new Error('В файле ключа ожидаются 64 hex-символа.');
-    return Buffer.from(encoded.trim(), 'hex');
+    return readStorageKey(config.otpKeyFile, config.protectedCredentials);
   }
   privateDir(config.dataDir);
   const path = join(config.dataDir, 'otp.key');
@@ -123,9 +125,8 @@ function syncPath(path) {
 export async function rotateStorageKey(config, recipient) {
   const oldKey = getOtpKey(config);
   if (config.protectedCredentials) {
-    const next = readServiceCredential(join(dirname(config.otpKeyFile), 'storage.next')).toString('utf8').trim();
-    if (!/^[a-f0-9]{64}$/i.test(next)) throw new Error('Проверьте подготовленный ключ storage.next.');
-    await rotateDatabaseKey(config.dataDir, oldKey, Buffer.from(next, 'hex'), recipient);
+    const next = readStorageKey(join(dirname(config.otpKeyFile), 'storage.next'), true);
+    await rotateDatabaseKey(config.dataDir, oldKey, next, recipient);
     return;
   }
   const path = config.production ? config.otpKeyFile : join(config.dataDir, 'otp.key');
@@ -139,7 +140,7 @@ export async function rotateStorageKey(config, recipient) {
     if (process.platform !== 'win32') syncPath(dirname(path));
   }
   privateFile(pending);
-  const next = config.production ? Buffer.from(readFileSync(pending, 'utf8').trim(), 'hex') : readLocalKey(pending);
+  const next = config.production ? readStorageKey(pending, false) : readLocalKey(pending);
   if (next.length !== 32) throw new Error('Проверьте подготовленный файл ключа.');
   await rotateDatabaseKey(config.dataDir, oldKey, next, recipient);
   renameSync(pending, path);
@@ -210,9 +211,15 @@ export function reserveLoginAttempt(db, source, username, now = Date.now()) {
 
 async function passwordMatches(key, ref, admin, password) {
   const candidate = await derivePassword(password, admin?.password_salt ?? dummySalt);
-  const expected = admin ? Buffer.from(unseal(admin.password_ciphertext,
-    passwordContext(ref, admin.password_salt, admin.otp_ciphertext), passwordKey(key)), 'hex') : dummyHash;
-  return expected.length === candidate.length && timingSafeEqual(candidate, expected) && Boolean(admin);
+  let expected = dummyHash;
+  try {
+    if (admin) expected = Buffer.from(unseal(admin.password_ciphertext,
+      passwordContext(ref, admin.password_salt, admin.otp_ciphertext), passwordKey(key)), 'hex');
+    return expected.length === candidate.length && timingSafeEqual(candidate, expected) && Boolean(admin);
+  } finally {
+    candidate.fill(0);
+    if (expected !== dummyHash) expected.fill(0);
+  }
 }
 
 function consumeSecondFactor(db, key, ref, admin, code, timestamp, recovery) {
@@ -233,9 +240,10 @@ function consumeSecondFactor(db, key, ref, admin, code, timestamp, recovery) {
 }
 
 // Called inside the same SQLite transaction as the protected operation.
-export function confirmAdminAction(db, key, session, code, now = Date.now()) {
+export function confirmAdminAction(db, key, session, code, now = Date.now(), approval = null) {
   if (!db.isTransaction) throw new Error('Для подтверждения нужна транзакция.');
   const ref = session.username;
+  if (approval && !accountApproved(db, key, ref, approval)) return { error: 401 };
   const budget = db.prepare("SELECT attempts, window_end FROM login_budgets WHERE scope = 'confirmation' AND subject = ?")
     .get(ref);
   const recent = budget && budget.window_end > now;
@@ -278,12 +286,22 @@ function matchesApproval(key, username, ref, ciphertext, approval) {
   return timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(approval.pin, 'hex'));
 }
 
-// Startup diagnostic only. Login still verifies the current enrollment in the database.
+function matchesEnrollment(key, row, approval) {
+  if (!row || !approval?.pin) return false;
+  const name = unseal(row.identity_ciphertext, row.username, adminIdentityKey(key));
+  return adminLookup(key, name) === row.username && matchesApproval(key, name, row.username, row.otp_ciphertext, approval);
+}
+
+function accountApproved(db, key, ref, approval) {
+  const account = db.prepare('SELECT username, identity_ciphertext, otp_ciphertext FROM admins WHERE username = ?').get(ref);
+  return matchesEnrollment(key, account, approval);
+}
+
+// Startup diagnostic. Production requests also check the specific account.
 export function adminEnrollmentReady(db, key, approval) {
   if (!approval?.pin) return false;
   for (const row of db.prepare('SELECT username, identity_ciphertext, otp_ciphertext FROM admins').iterate()) {
-    const name = unseal(row.identity_ciphertext, row.username, adminIdentityKey(key));
-    if (adminLookup(key, name) === row.username && matchesApproval(key, name, row.username, row.otp_ciphertext, approval)) return true;
+    if (matchesEnrollment(key, row, approval)) return true;
   }
   return false;
 }
@@ -315,7 +333,7 @@ export function acceptablePassword(value, username) {
   return !['тихаяформа', 'tihayaforma', 'tikhayaforma', 'carolparolorla'].some(word => candidate.includes(word));
 }
 
-export async function changeAdminPassword(db, key, signingKey, session, ip, { password, newPassword, code }) {
+export async function changeAdminPassword(db, key, signingKey, session, ip, { password, newPassword, code }, approval = null) {
   const ref = session.username;
   if (password === newPassword || !acceptablePassword(newPassword, readAdminName(db, key, ref))) return false;
   const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(ref);
@@ -325,6 +343,7 @@ export async function changeAdminPassword(db, key, signingKey, session, ip, { pa
   const protectedHash = seal(hash, passwordContext(ref, salt, admin.otp_ciphertext), passwordKey(key));
   return transaction(db, () => {
     if (activeSession(db, signingKey, session.hash, ip)?.username !== ref
+        || (approval && !accountApproved(db, key, ref, approval))
         || !consumeSecondFactor(db, key, ref, admin, code, Date.now(), null)) return false;
     db.prepare('UPDATE admins SET password_salt = ?, password_ciphertext = ? WHERE username = ?').run(salt, protectedHash, ref);
     db.prepare('DELETE FROM sessions WHERE username = ?').run(ref);
@@ -389,10 +408,14 @@ export function formTokenMatches(key, config, req, purpose, now = Date.now()) {
     && (purpose !== 'booking' || age >= 1500);
 }
 
-export function currentSession(db, key, config, req, ip) {
+export function currentSession(db, key, config, req, ip, storageKey) {
   const token = readCookie(req, config.cookieName);
   if (!/^[\w-]{43}$/.test(token)) return null;
   const session = activeSession(db, key, hashToken(token), ip);
+  if (session && config.production && !accountApproved(db, storageKey, session.username, config.adminApproval)) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.hash);
+    return null;
+  }
   return session ? { ...session, csrf: createHmac('sha256', token).update('forma:csrf').digest('base64url') } : null;
 }
 

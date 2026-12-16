@@ -5,13 +5,37 @@ import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { checkApiQuery, decodeObject, readJson, requestBodies } from '../src/api-input.js';
-import { apiFetchAllowed, resolveApiRoute } from '../src/api-routes.js';
+import { checkApiQuery, checkRouteInput, decodeObject, readJson, requestBodies } from '../src/api-input.js';
+import { adminResource, apiFetchAllowed, canonicalPath, resolveApiRoute } from '../src/api-routes.js';
 import { responseBody } from '../src/api-output.js';
 import { encryptForRecipient, fingerprint } from '../src/contacts.js';
 import { createConcurrencyLimiter } from '../src/limits.js';
 import { createTrafficMeter } from '../src/monitor.js';
 import { checkPublicPages } from '../deploy/public-check.js';
+import { appScript, stylesheet, assets } from '../src/assets.js';
+import { booking } from '../src/views.js';
+
+test('request paths have one spelling and administrative subpaths share one boundary', () => {
+  for (const path of ['/', '/.well-known/security.txt', '/admin', '/api/workshops', '/assets/style.css']) {
+    assert.equal(canonicalPath(path), path);
+    if (path !== '/') assert.equal(canonicalPath(path + '/'), path);
+  }
+  for (const path of ['admin', '/booking//', '/studio/./', '/assets/../', '/foo bar', '/a%20b']) {
+    assert.equal(canonicalPath(path), null);
+  }
+  for (const path of ['/admin', '/admin/', '/admin/client.js', '/api/admin', '/api/admin/session']) {
+    assert.equal(adminResource(path), true);
+  }
+  assert.equal(adminResource('/api/workshops'), false);
+  const check = (path, raw, headers = {}) => checkRouteInput(path, new URLSearchParams(raw), raw, headers);
+  check('/booking', 'workshop=wheel');
+  check('/api/admin/bookings', 'page=1&status=new');
+  for (const [path, query] of [['/booking', 'workshop=wheel&workshop=glazing'], ['/admin', 'page=2'],
+    ['/healthz', 'format=html'], ['/api/admin/bookings', 'page=1&']]) {
+    assert.throws(() => check(path, query), { status: 400 });
+  }
+  assert.throws(() => check('/api/bookings', '', { 'x-method-override': ['POST'] }), { status: 400 });
+});
 
 test('only registered API paths resolve and browser metadata must agree with fetch', () => {
   for (const path of ['/api/unknown', '/api/admin/bookings/{id}', '/api/admin/bookings/123', '/api/admin/bookings/0123456789abcdef/other']) {
@@ -201,17 +225,31 @@ test('watch checks public content, rejects errors and emits only fixed metadata'
   const fetchPage = async (url, options) => {
     assert.equal(options.redirect, 'error');
     assert.equal(options.credentials, 'omit');
-    if (url.pathname === '/healthz') return Response.json({ status: 'ok' });
-    if (url.pathname === '/api/workshops') return Response.json({ workshops: [{ slug: 'wheel', title: 'Test' }] });
-    return new Response('<form id="booking-form"><input name="csrf_token"></form>', { headers: { 'Content-Type': 'text/html' } });
+    const headers = { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+      'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' };
+    if (url.pathname === '/healthz') return Response.json({ status: 'ok' }, { headers });
+    if (url.pathname === '/api/workshops') return Response.json({ workshops: [{ slug: 'wheel', title: 'Test' }] }, { headers });
+    if (url.pathname === '/booking') return new Response(booking([], null, 'test'), { headers: {
+      ...headers, 'Content-Type': 'text/html', 'Content-Security-Policy': `script-src '${appScript.integrity}'`,
+    } });
+    const asset = assets.get(url.pathname);
+    if (asset) return new Response(asset.body, { headers: { ...headers, 'Content-Type': asset.type, 'Cache-Control': 'public' } });
+    return new Response('', { status: 404, headers });
   };
   const result = await checkPublicPages(origin, fetchPage);
-  assert.deepEqual(result.map(r => r.ok), [true, true, true]);
+  assert.deepEqual(result.map(r => r.path), ['/healthz', '/api/workshops', '/booking', stylesheet.path, appScript.path, '/admin', '/api/admin/session']);
+  assert.ok(result.every(r => r.ok));
   for (const entry of result) assert.deepEqual(Object.keys(entry), ['path', 'ok', 'ms']);
-  const invalid = await checkPublicPages(origin, async url => {
+  const invalid = await checkPublicPages(origin, async (url, options) => {
     if (url.pathname === '/healthz') throw new Error('offline');
-    if (url.pathname === '/booking') return new Response(' '.repeat(65537), { headers: { 'Content-Type': 'text/html' } });
-    return Response.json({ workshops: [] });
+    const { headers } = await fetchPage(url, options);
+    if (url.pathname === '/booking') return new Response(' '.repeat(65537), { headers });
+    if (url.pathname === '/admin') return new Response('', { status: 200, headers });
+    if (url.pathname === '/api/admin/session') {
+      headers.set('Set-Cookie', 'test=1');
+      return new Response('', { status: 404, headers });
+    }
+    return new Response('{"workshops":[]}', { headers });
   });
-  assert.deepEqual(invalid.map(r => r.ok), [false, false, false]);
+  assert.ok(invalid.every(r => !r.ok));
 });

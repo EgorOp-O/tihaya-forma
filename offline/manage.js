@@ -1,5 +1,6 @@
-import { lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, isAbsolute, join } from 'node:path';
+import { unlinkSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { readSingleFile } from '../src/files.js';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { assertPrivateLocation } from '../src/config.js';
@@ -23,9 +24,9 @@ async function promptPassphrase() {
 }
 
 function readBounded(path) {
-  const info = lstatSync(path);
-  if (!info.isFile() || info.size > 12288) throw new Error('Некорректный файл.');
-  return readFileSync(path, 'utf8');
+  const { body } = readSingleFile(resolve(path), 12288);
+  try { return body.toString('utf8'); }
+  finally { body.fill(0); }
 }
 
 const [action, directory, file, previousDirectory] = process.argv.slice(2);

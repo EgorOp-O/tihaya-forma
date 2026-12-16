@@ -20,6 +20,10 @@ jobs:
       - name: Reject private files in the release tree
         shell: bash
         run: |
+          if git ls-files --stage | grep -E '^(120000|160000) ' >/dev/null; then
+            echo 'Release files must be regular files' >&2
+            exit 1
+          fi
           shopt -s nocasematch
           git ls-files -z | while IFS= read -r -d '' path; do
             case "$path" in
@@ -61,9 +65,9 @@ jobs:
       - run: npm audit signatures
       - run: npm audit
       - run: npm test
-      - name: Check coverage of database, cryptography and authentication
+      - name: Check coverage of API, storage and authentication
         if: runner.os == 'Linux'
-        run: node --test --experimental-test-coverage --test-coverage-include='src/{auth,contacts,db,history,secrets}.js' --test-coverage-lines=75
+        run: node --test --experimental-test-coverage --test-coverage-include='src/{api-*,auth,config,contacts,db,files,history,limits,monitor,proxy,secrets,server,tls}.js' --test-coverage-lines=75
       - name: Verify the production test can run under Docker-style root
         if: runner.os == 'Linux'
         run: sudo "$(command -v node)" --test --test-name-pattern='production HTTPS' test/studio.test.js

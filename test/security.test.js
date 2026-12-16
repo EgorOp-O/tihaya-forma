@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { readSingleFile } from '../src/files.js';
+import { currentSession } from '../src/auth.js';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -412,6 +414,20 @@ test('data directory cannot resolve through an alias into the repository', async
   assert.throws(() => loadConfig({ APP_MODE: 'local', APP_DATA_DIR: join(alias, 'private-data') }), /вне репозитория/);
 });
 
+test('bounded file reads require one regular file under its canonical directory', async t => {
+  const directory = await temporaryDirectory(t);
+  const path = join(directory, 'resource');
+  await writeFile(path, 'fixture');
+  assert.equal(readSingleFile(path, 7).body.toString(), 'fixture');
+  assert.throws(() => readSingleFile(path, 6));
+  assert.throws(() => readSingleFile(directory, 512));
+  const alias = join(await temporaryDirectory(t), 'alias');
+  await symlink(directory, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => readSingleFile(join(alias, 'resource'), 512));
+  await link(path, join(directory, 'second-name'));
+  assert.throws(() => readSingleFile(path, 512));
+});
+
 test('production encryption key can be mounted separately and must be private', async t => {
   const directory = await temporaryDirectory(t);
   const secrets = join(directory, 'secrets');
@@ -728,6 +744,29 @@ test('a configured private slot selects only a previously initialized store', as
   assert.equal(loadConfig(env).dataDir, path);
 });
 
+test('a live production session requires the approved enrollment on each read', async t => {
+  const config = localConfig(await temporaryDirectory(t));
+  const master = randomBytes(32);
+  const { db, vault } = await openDatabase(config.dataDir, master);
+  try {
+    const username = 'test-owner';
+    const credentials = await provisionAdmin(db, master, username, false, vault.trafficKey);
+    const certificate = 'AB'.repeat(32);
+    const adminApproval = { certificate, pin: existingApproval(db, master, username, certificate) };
+    const signingKey = randomBytes(32);
+    const ip = '127.0.0.1';
+    const token = await login(db, master, signingKey, ip,
+      { username, password: credentials.password, code: credentials.recoveryCodes[0] }, vault.trafficKey, adminApproval);
+    assert.ok(token);
+    const read = approval => currentSession(db, signingKey,
+      { production: true, adminApproval: approval, cookieName: '__Host-forma_session' },
+      { headers: { cookie: '__Host-forma_session=' + token } }, ip, master);
+    assert.ok(read(adminApproval));
+    assert.equal(read({ ...adminApproval, pin: null }), null);
+    assert.equal(read(adminApproval), null);
+  } finally { db.close(); }
+});
+
 test('operator approval follows certificate and enrollment, confirmations commit with the operation', async t => {
   const config = localConfig(await temporaryDirectory(t));
   const master = randomBytes(32);
@@ -753,8 +792,11 @@ test('operator approval follows certificate and enrollment, confirmations commit
         confirmAdminAction(db, master, session, adjacent, now)), { error: 403 });
     }
     const check = () => confirmAdminAction(db, master, session, code, now);
+    const changed = { certificate: 'CD'.repeat(32), pin };
+    assert.deepEqual(transaction(db, () => confirmAdminAction(db, master, session, code, now, changed)), { error: 401 });
+    const approved = { certificate, pin };
     assert.throws(() => transaction(db, () => {
-      assert.equal(check(), null);
+      assert.equal(confirmAdminAction(db, master, session, code, now, approved), null);
       throw new Error('transaction cancelled');
     }), /cancelled/);
     assert.equal(transaction(db, check), null);
