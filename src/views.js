@@ -68,7 +68,7 @@ export function studio() {
 
 export function booking(workshops, selected, csrf) {
   return layout('Записаться', '/booking', `<section class="wrap page form-page">
-    ${heading('Запись', 'Время для глины', 'Оставьте заявку. Администратор свяжется с вами по почте, чтобы согласовать дату и время.')}
+    ${heading('Запись', 'Время для глины', 'Это учебная форма. Используйте вымышленные имя и адрес почты. Заявка не бронирует реальное занятие.')}
     <div class="form-layout"><form id="booking-form" class="form-panel" action="/api/bookings" method="post">
       <input type="hidden" name="csrf_token" value="${escape(csrf)}">
       <div class="booking-trap" aria-hidden="true"><label>Оставьте поле пустым<input name="website" tabindex="-1" autocomplete="off"></label></div>
@@ -79,20 +79,20 @@ export function booking(workshops, selected, csrf) {
       <label class="checkbox"><input name="consent" type="checkbox" required><span>Я согласен на <a href="/privacy">обработку данных</a> для записи.</span></label>
       <button class="button" type="submit">Отправить заявку ${arrow}</button><p class="feedback" id="booking-feedback" role="status" tabindex="-1" hidden></p>
       <noscript><p>Для отправки заявки включите JavaScript.</p></noscript>
-    </form><aside class="booking-aside"><h2>Как это работает</h2><ol><li>Вы выбираете занятие и оставляете контакты.</li><li>Администратор рассматривает заявку и согласует время по почте.</li><li>Вы приходите в студию. Глина и инструменты уже ждут.</li></ol></aside></div></section>`);
+    </form><aside class="booking-aside"><h2>Как это работает</h2><ol><li>Вы выбираете занятие и заполняете форму тестовыми данными.</li><li>После отправки на странице появится номер заявки.</li><li>Администратор сможет подтвердить или отклонить заявку.</li></ol></aside></div></section>`);
 }
 
 export function privacy() {
   return layout('Обработка данных', '/privacy', `<section class="wrap page prose">${heading('Информация для посетителей', 'Обработка данных', '')}
-    <p>Форма записи сохраняет имя, адрес электронной почты, выбранное занятие, число участников и пожелания, если вы их указали. Эти сведения используются для обработки заявки и согласования занятия.</p>
+    <p>Форма записи сохраняет имя, адрес электронной почты, выбранное занятие, число участников и пожелания, если вы их указали. Эти сведения используются для демонстрации обработки заявок.</p>
     <p>Данные заявки доступны администратору студии после входа. На сайте они публично не отображаются. Для защиты форм используются временные файлы cookie. Для административного входа используется сеансовый файл cookie.</p>
-    <p>Срок хранения заявок в рабочей базе составляет до 90 дней при ежедневной очистке. Зашифрованные резервные копии хранятся ещё до 30 дней по политике хранилища.</p>
+    <p>Ежедневная очистка удаляет из рабочей базы заявки старше 90 дней вместе с историей статусов. Автоматическое резервное копирование в приложении отключено.</p>
     <p>«Тихая форма» — учебный проект. Для демонстрации используйте вымышленные контакты.</p></section>`);
 }
 
 export function admin(session, csrf) {
   if (!session) return layout('Вход администратора', '/admin', `<section class="wrap page login-page">
-    ${heading('Администрирование', 'Вход', 'Введите логин, пароль и код из приложения-аутентификатора.')}
+    ${heading('Администрирование', 'Вход', 'Для входа подойдёт код из приложения или код восстановления. Для получения контактов и смены статуса нужен новый код из приложения.')}
     <form id="login-form" class="form-panel" action="/api/admin/login" method="post"><input type="hidden" name="csrf_token" value="${escape(csrf)}"><label>Логин<input name="username" autocomplete="username" autocapitalize="none" minlength="3" maxlength="32" required></label>
     <label>Пароль<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
     <label>Код из приложения или код восстановления<input name="code" autocapitalize="none" autocomplete="one-time-code" pattern="(?:[0-9]{6}|(?:[A-Za-z0-9_]|-){27})" maxlength="27" required></label>

@@ -3,6 +3,10 @@ import { seal, unseal } from './secrets.js';
 
 const anchorContext = 'forma:history-anchor:v1';
 const empty = [0, ''];
+// Only keep keyed digests, never journal contents. The chain on disk stays unchanged.
+const verifiedBlocks = new WeakMap();
+const blockSize = 256;
+const maxBlocks = 512;
 const readAnchor = (db, key) => {
   const row = db.prepare("SELECT value FROM protected_state WHERE name = 'history'").get();
   if (!row) throw new Error('Отсутствует контрольная запись журнала.');
@@ -24,13 +28,38 @@ function checkHead(left, right) {
 }
 
 export function verifyHistory(db, key) {
+  const cached = verifiedBlocks.get(db);
+  const next = [];
   let head = empty;
-  for (const row of db.prepare('SELECT * FROM booking_history ORDER BY id').iterate()) {
-    const tag = historyTag(key, head[1], row);
-    checkHead([row.id, tag], [row.id, row.history_tag]);
-    head = [row.id, tag];
+  const rows = [];
+  function verifyBlock() {
+    // Include the incoming chain link, all authenticated fields and every stored tag.
+    const digest = next.length < maxBlocks
+      ? createHmac('sha256', key).update(JSON.stringify(['history-block-v1', head, rows])).digest('hex')
+      : null;
+    if (digest && cached?.[next.length] === digest) {
+      const last = rows.at(-1);
+      head = [last[0], last[6]];
+    } else {
+      for (const [id, booking_id, username, from_status, to_status, changed_at, stored] of rows) {
+        const tag = historyTag(key, head[1], { id, booking_id, username, from_status, to_status, changed_at });
+        checkHead([id, tag], [id, stored]);
+        head = [id, tag];
+      }
+    }
+    if (digest) next.push(digest);
+    rows.length = 0;
   }
+  const statement = db.prepare(`SELECT id, booking_id, username, from_status, to_status, changed_at, history_tag
+    FROM booking_history ORDER BY id`);
+  statement.setReturnArrays(true);
+  for (const row of statement.iterate()) {
+    rows.push(row);
+    if (rows.length === blockSize) verifyBlock();
+  }
+  if (rows.length) verifyBlock();
   checkHead(head, readAnchor(db, key));
+  verifiedBlocks.set(db, next);
 }
 
 export function rebuildHistory(db, key) {

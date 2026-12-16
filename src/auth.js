@@ -272,15 +272,27 @@ export function existingApproval(db, key, username, certificate) {
   return enrollmentApproval(username, unseal(admin.otp_ciphertext, ref, key), certificate);
 }
 
+function matchesApproval(key, username, ref, ciphertext, approval) {
+  if (!approval?.pin) return false;
+  const expected = enrollmentApproval(username, unseal(ciphertext, ref, key), approval.certificate);
+  return timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(approval.pin, 'hex'));
+}
+
+// Startup diagnostic only. Login still verifies the current enrollment in the database.
+export function adminEnrollmentReady(db, key, approval) {
+  if (!approval?.pin) return false;
+  for (const row of db.prepare('SELECT username, identity_ciphertext, otp_ciphertext FROM admins').iterate()) {
+    const name = unseal(row.identity_ciphertext, row.username, adminIdentityKey(key));
+    if (adminLookup(key, name) === row.username && matchesApproval(key, name, row.username, row.otp_ciphertext, approval)) return true;
+  }
+  return false;
+}
+
 export async function login(db, otpKey, sessionKey, ip, { username, password, code }, trafficKey = null, approval = null) {
   const ref = adminLookup(otpKey, username);
   const admin = db.prepare('SELECT password_salt, password_ciphertext, otp_ciphertext FROM admins WHERE username = ?').get(ref);
   if (!(await passwordMatches(otpKey, ref, admin, password))) return null;
-  if (approval) {
-    if (!approval.pin) return null;
-    const expected = enrollmentApproval(username, unseal(admin.otp_ciphertext, ref, otpKey), approval.certificate);
-    if (!timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(approval.pin, 'hex'))) return null;
-  }
+  if (approval && !matchesApproval(otpKey, username, ref, admin.otp_ciphertext, approval)) return null;
   const recovery = trafficKey && recoveryFormat.test(code) ? { trafficKey, username } : null;
   if (!recovery && !otpFormat.test(code)) return null;
   const timestamp = Date.now();

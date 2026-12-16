@@ -1,7 +1,22 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { armor, Decrypter, Encrypter, generateHybridIdentity, identityToRecipient } from 'age-encryption';
 import { compactDecrypt } from 'jose';
-import { ageArmorHeader, ageFingerprint, fingerprint } from '../src/contacts.js';
+import { ageArmorHeader, ageFingerprint, encryptForRecipient, fingerprint } from '../src/contacts.js';
+
+// Verify the actual encryption and decryption paths without reading a booking.
+export async function checkContactKey(recipient, privateKey, passphrase) {
+  const id = randomBytes(8).toString('hex');
+  const expected = randomBytes(32).toString('hex');
+  try {
+    const envelope = await encryptForRecipient(recipient, {
+      id, name: 'Test', email: 'check@example.invalid', comment: expected,
+    });
+    const contact = await decryptContact(envelope, id, privateKey, passphrase);
+    if (contact.comment !== expected) throw new Error();
+  } catch {
+    throw new Error('Проверка не пройдена. Сверьте пару ключей и код открытия.');
+  }
+}
 
 export function generateRecipient() {
   const passphrase = randomBytes(32).toString('base64url');

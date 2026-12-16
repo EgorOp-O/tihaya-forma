@@ -3,9 +3,10 @@ import { basename, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { assertPrivateLocation } from '../src/config.js';
+import { loadRecipient } from '../src/contacts.js';
 import { privateDir, privateFile } from '../src/db.js';
 import { withOperatorTerminal } from '../src/operator-terminal.js';
-import { decryptContact, generateHybridRecipient } from './contacts.js';
+import { checkContactKey, decryptContact, generateHybridRecipient } from './contacts.js';
 
 async function promptPassphrase() {
   const output = new Writable({ write(_chunk, _encoding, done) { done(); } });
@@ -52,6 +53,19 @@ try {
       console.log('Сохраните этот код отдельно от contacts-private.age. Он показывается один раз.');
       await display(credentials.passphrase + '\n');
     });
+  } else if (action === 'check') {
+    if (!/^[a-f0-9]{64}$/i.test(file ?? '') || (previousDirectory && previousDirectory !== '--legacy')) {
+      throw new Error('Укажите SHA-256 открытого ключа. Для прежней пары JWE добавьте --legacy.');
+    }
+    const legacy = previousDirectory === '--legacy';
+    const recipient = loadRecipient({
+      contactsPublicFile: join(directory, legacy ? 'contacts-public.pem' : 'contacts-public.age.pub'),
+      contactsFingerprint: file.toLowerCase(), contactsRequirePq: !legacy,
+    });
+    const path = join(directory, legacy ? 'contacts-private.pem' : 'contacts-private.age');
+    privateFile(path);
+    await checkContactKey(recipient, readBounded(path), await promptPassphrase());
+    console.log('Ключи соответствуют отпечатку. Тестовое сообщение расшифровано.');
   } else if (action === 'open' && file) {
     const match = /^contact-([a-f0-9]{16})(?: \(\d+\))?\.(age|jwe)$/.exec(basename(file));
     if (!match) throw new Error('Укажите скачанный файл contact-<номер>.age или contact-<номер>.jwe.');
@@ -83,7 +97,7 @@ try {
       throw new Error('Не удалось открыть заявку. Проверьте ключ, код, имя и целостность файла.');
     }
   } else {
-    throw new Error('Используйте contacts:keys или contacts:open с каталогом ключей и файлом заявки.');
+    throw new Error('Используйте contacts:keys, contacts:check или contacts:open.');
   }
 } catch (error) {
   console.error(error.message);

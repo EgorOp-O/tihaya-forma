@@ -14,6 +14,7 @@
     "key:rotate": "node --env-file-if-exists=.env src/manage.js key:rotate",
     "contacts:upgrade": "node --env-file-if-exists=.env src/manage.js contacts:upgrade",
     "contacts:keys": "node offline/manage.js keys",
+    "contacts:check": "node offline/manage.js check",
     "contacts:open": "node offline/manage.js open",
     "bookings:purge": "node --env-file-if-exists=.env src/manage.js bookings:purge",
     "bookings:export": "node --env-file-if-exists=.env src/manage.js bookings:export",

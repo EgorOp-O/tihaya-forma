@@ -117,6 +117,8 @@ wait_for_event() {
   return 1
 }
 
+wait_for_event admin_approval_required
+
 openssl req -x509 -new -days 1 -set_serial 2 -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1,DNS:studio.example.net' \
   -key "$fixtures/privkey.pem" -out "$fixtures/renewed.pem" 2>/dev/null
 sudo install -m 0644 "$fixtures/renewed.pem" /etc/tihaya-forma/tls/fullchain.pem

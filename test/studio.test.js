@@ -185,6 +185,11 @@ async function bookingFlow(t, offline) {
       assert.match(policy, /trusted-types 'none'/);
       const page = await response.text();
       assert.match(page, /<html lang="ru">/);
+      if (path === '/privacy') {
+        assert.match(page, /заявки старше 90 дней вместе с историей статусов/);
+        assert.doesNotMatch(page, /до 30 дней/);
+      }
+      if (path === '/booking') assert.match(page, /вымышленные имя и адрес почты/);
       assert.ok(page.includes(`<script type="module" src="${src}" integrity="${hash}"></script>`));
     }
     assert.equal((await request('/admin', { headers: { 'Sec-Fetch-Site': 'none' } })).status, 200);

@@ -10,16 +10,16 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { armor, Decrypter, generateHybridIdentity, identityToRecipient } from 'age-encryption';
 import { Secret, TOTP } from 'otpauth';
-import { confirmAdminAction, existingApproval, enrollmentApproval, changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
+import { adminEnrollmentReady, confirmAdminAction, existingApproval, enrollmentApproval, changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
 import { archiveRecipient, writeArchive } from '../src/archives.js';
 import { loadConfig, verifyVolumeId } from '../src/config.js';
 import { upgradeLegacyContacts, openVisitorStore, activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
-  openDatabase, privateDir, releaseContact, rotateDatabaseKey, saveSession, transaction } from '../src/db.js';
+  openDatabase, privateDir, purgeBookings, releaseContact, rotateDatabaseKey, saveSession, transaction } from '../src/db.js';
 import { ageArmorHeader, ageFingerprint, loadRecipient, readContact } from '../src/contacts.js';
-import { decryptContact, generateHybridRecipient, generateRecipient } from '../offline/contacts.js';
+import { checkContactKey, decryptContact, generateHybridRecipient, generateRecipient } from '../offline/contacts.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter } from '../src/limits.js';
 import { adminLookup, bookingKey, passwordContext, passwordKey, seal, sessionKey, unseal } from '../src/secrets.js';
-import { verifyHistory } from '../src/history.js';
+import { appendHistory, verifyHistory } from '../src/history.js';
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-security-'));
@@ -694,6 +694,9 @@ test('operator approval follows certificate and enrollment, confirmations commit
     const certificate = 'AB'.repeat(32);
     const credentials = await provisionAdmin(db, master, username, false, vault.trafficKey);
     const pin = existingApproval(db, master, username, certificate);
+    assert.equal(adminEnrollmentReady(db, master, { certificate, pin }), true);
+    assert.equal(adminEnrollmentReady(db, master, { certificate, pin: null }), false);
+    assert.equal(adminEnrollmentReady(db, master, { certificate: 'CD'.repeat(32), pin }), false);
     assert.equal(pin, enrollmentApproval(username, credentials.otpSecret, certificate));
     assert.notEqual(pin, existingApproval(db, master, username, 'CD'.repeat(32)));
     const ref = adminLookup(master, username);
@@ -714,5 +717,58 @@ test('operator approval follows certificate and enrollment, confirmations commit
     assert.equal(transaction(db, check).error, 429);
     await provisionAdmin(db, master, username, true, vault.trafficKey);
     assert.notEqual(existingApproval(db, master, username, certificate), pin);
+    assert.equal(adminEnrollmentReady(db, master, { certificate, pin }), false);
+    const updated = existingApproval(db, master, username, certificate);
+    assert.equal(adminEnrollmentReady(db, master, { certificate, pin: updated }), true);
+  } finally { db.close(); }
+});
+
+test('offline key check exercises hybrid and legacy recipients without any booking', async t => {
+  const directory = await temporaryDirectory(t);
+  for (const pair of [await generateHybridRecipient(), generateRecipient()]) {
+    const path = join(directory, 'recipient.pub');
+    await writeFile(path, pair.publicKey);
+    const recipient = loadRecipient({ contactsPublicFile: path, contactsFingerprint: pair.id });
+    await checkContactKey(recipient, pair.privateKey, pair.passphrase);
+    await assert.rejects(checkContactKey(recipient, pair.privateKey, randomBytes(32).toString('base64url')), /Проверка не пройдена/);
+  }
+});
+
+test('repeated history checks validate changed blocks, the tail and the anchor across retention', async t => {
+  const { dataDir } = localConfig(await temporaryDirectory(t));
+  const master = randomBytes(32);
+  const { db, vault } = await openDatabase(dataDir, master);
+  try {
+    await provisionAdmin(db, master, 'history-test', false, vault.trafficKey);
+    const username = adminLookup(master, 'history-test');
+    const before = Date.now() - 90 * 86400000;
+    const ids = [-1, 0, 1].map(() => randomBytes(8).toString('hex'));
+    transaction(db, () => {
+      ids.forEach((id, i) => insertBooking(db, vault, {
+        id, workshop: 'wheel', guests: 1, name: 'Test', email: 'test@example.invalid',
+        comment: '', createdAt: before + i - 1,
+      }));
+      for (let i = 0; i < 520; i++) {
+        appendHistory(db, vault.key, { bookingId: ids[i % 3], username, from: 'new', to: 'confirmed', at: before + i });
+      }
+    });
+    const verify = () => verifyHistory(db, vault.key);
+    verify();
+    verify();
+    for (const id of [1, 256, 257, 512, 520]) {
+      db.exec('BEGIN');
+      db.prepare('UPDATE booking_history SET changed_at = changed_at + 1 WHERE id = ?').run(id);
+      assert.throws(verify, /целостность/);
+      db.exec('ROLLBACK');
+      verify();
+    }
+    db.exec("BEGIN; DELETE FROM protected_state WHERE name = 'history'");
+    assert.throws(verify, /контрольная запись/);
+    db.exec('ROLLBACK');
+    assert.equal(purgeBookings(db, vault, before), 1);
+    assert.deepEqual(db.prepare('SELECT id FROM bookings ORDER BY created_at').all().map(row => row.id), ids.slice(1));
+    assert.equal(db.prepare('SELECT count(*) AS n FROM booking_history').get().n, 346);
+    verify();
+    verify();
   } finally { db.close(); }
 });

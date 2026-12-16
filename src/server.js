@@ -5,7 +5,7 @@ import { TextDecoder } from 'node:util';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
 import { activeSession, changeStatus, holdStorageLease, openVisitorStore, listBookings, openDatabase, releaseContact, statuses } from './db.js';
 import { loadRecipient } from './contacts.js';
-import { confirmAdminAction, changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
+import { adminEnrollmentReady, confirmAdminAction, changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
   otpFormat, readAdminName, recoveryFormat, reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter, createConnectionLimiter, createRateLimiter, networkKey } from './limits.js';
 import { scopedRef, sessionKey } from './secrets.js';
@@ -585,6 +585,13 @@ await Promise.all([
   new Promise(resolve => server.listen(config.port, config.bind, resolve)),
   ...(adminServer ? [new Promise(resolve => adminServer.listen(config.adminPort, '127.0.0.1', resolve))] : []),
 ]);
+if (config.production) {
+  try {
+    audit(adminEnrollmentReady(db, otpKey, config.adminApproval) ? 'admin_enrollment_ready' : 'admin_approval_required');
+  } catch {
+    audit('admin_enrollment_check_failed');
+  }
+}
 console.log(`Тихая форма: ${config.origin.origin}`);
 
 let stopping = false;

@@ -98,6 +98,9 @@ try {
       await display(`Логин: ${username}\nПароль: ${credentials.password}\nКлюч TOTP (Base32): ${credentials.otpSecret}\n`
         + 'В приложении-аутентификаторе добавьте ключ вручную: 6 цифр, SHA‑1, интервал 30 секунд.\n'
         + 'Одноразовые коды восстановления\n' + credentials.recoveryCodes.join('\n') + '\n');
+      if (config.production) {
+        await display('Для входа владельца подтвердите учётную запись через admin:approval, обновите ADMIN_ENROLLMENT_PIN и перезапустите службу.\n');
+      }
     });
   } else {
     throw new Error('Использование: npm run admin:create -- supervisor (логин: 3–32 строчных латинских символа, цифры, _ или -).');
