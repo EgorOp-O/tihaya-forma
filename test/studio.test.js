@@ -455,7 +455,7 @@ async function bookingFlow(t, offline) {
     const opened = offline ? await decryptContact(data.envelope, id, keys.privateKey, keys.passphrase) : data;
     assert.deepEqual(opened, { name: booking.name, email: booking.email, comment: booking.comment });
     const limited = await request(reveal, write('POST', view, antiCsrf));
-    assert.equal(limited.status, 429);
+    await contractResponse(limited, 'POST', '/api/admin/bookings/{id}/contact', 429);
     assert.ok(Number(limited.headers.get('retry-after')) > 0);
     const update = { status: 'confirmed', version: page.bookings[0].version, code: await nextCode() };
     assert.equal((await request(target, write('PATCH', { ...update, code: view.code }, antiCsrf))).status, 403);

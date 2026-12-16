@@ -11,8 +11,11 @@ async function request(path, { method = 'GET', body, csrf } = {}) {
   if (csrf) headers['X-CSRF-Token'] = csrf;
   let response;
   try {
+    // Firefox sends Origin: null on same-origin POST under document-wide no-referrer.
+    // Send only the origin for this fetch. Cross-origin requests and redirects remain forbidden.
     response = await fetch(path, { method, headers, body: JSON.stringify(body), cache: 'no-store',
-      credentials: 'same-origin', mode: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(15000) });
+      credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'strict-origin',
+      redirect: 'error', signal: AbortSignal.timeout(15000) });
   } catch {
     throw new Error('Не удалось связаться с сервером. Попробуйте ещё раз.');
   }

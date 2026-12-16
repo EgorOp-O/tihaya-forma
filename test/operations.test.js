@@ -83,6 +83,27 @@ test('contact responses default to offline mode and never fall back to plaintext
   assert.deepEqual(responseBody(operation, { ...contact, envelope }, false), contact);
 });
 
+test('browser API calls preserve the origin without forwarding a page path or following redirects', async () => {
+  const common = readFileSync(new URL('../src/client-common.js', import.meta.url), 'utf8');
+  const calls = [];
+  const context = {
+    AbortSignal, fetch: async (path, options) => {
+      calls.push({ path, options });
+      return new Response(null, { status: 204 });
+    },
+  };
+  runInNewContext(common, context);
+  for (const method of ['GET', 'POST', 'PATCH']) await context.request('/api/example', { method });
+  assert.equal(calls.length, 3);
+  for (const { options } of calls) {
+    assert.equal(options.referrerPolicy, 'strict-origin');
+    assert.equal(options.mode, 'same-origin');
+    assert.equal(options.credentials, 'same-origin');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.cache, 'no-store');
+  }
+});
+
 test('browser forms enable submission only after their required features are available', () => {
   const common = readFileSync(new URL('../src/client-common.js', import.meta.url), 'utf8');
   function simulate(id, secure, dialog) {
