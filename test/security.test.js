@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { chmod, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,6 +11,7 @@ import { promisify } from 'node:util';
 import { armor, Decrypter, generateHybridIdentity, identityToRecipient } from 'age-encryption';
 import { Secret, TOTP } from 'otpauth';
 import { confirmAdminAction, existingApproval, enrollmentApproval, changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
+import { archiveRecipient, writeArchive } from '../src/archives.js';
 import { loadConfig, verifyVolumeId } from '../src/config.js';
 import { upgradeLegacyContacts, openVisitorStore, activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
   openDatabase, privateDir, releaseContact, rotateDatabaseKey, saveSession, transaction } from '../src/db.js';
@@ -110,7 +112,7 @@ test('a verified backup restores encrypted bookings and history without carrying
   }
 });
 
-test('management commands encrypt complete exports and publish restorable backups without overwrites', async t => {
+test('exports and snapshots round-trip through age and the CLI refuses unprotected staging', async t => {
   const directory = await temporaryDirectory(t);
   const config = localConfig(directory);
   const master = getOtpKey(config);
@@ -155,7 +157,12 @@ test('management commands encrypt complete exports and publish restorable backup
   await assert.rejects(manage('bookings:export', exportPath, publicFile, fingerprint), /EEXIST/);
   assert.deepEqual(await readFile(exportPath), encrypted);
 
-  await manage('backup:archive', backupPath, publicFile, fingerprint);
+  await assert.rejects(manage('backup:create', join(archiveDir, 'raw')));
+  await assert.rejects(manage('backup:archive', backupPath, publicFile, fingerprint), /tmpfs/);
+  assert.deepEqual(await readdir(archiveDir), ['bookings.age']);
+  // Only synthetic fixtures are staged directly in the cross-platform test.
+  const snapshot = await createBackup(config.dataDir, master, join(directory, 'fixture'));
+  await writeArchive(backupPath, archiveRecipient(backupPath, publicFile, fingerprint), createReadStream(snapshot));
   assert.deepEqual((await readdir(archiveDir)).sort(), ['backup.age', 'bookings.age']);
   const restorePath = join(directory, 'restore');
   privateDir(restorePath);

@@ -15,8 +15,6 @@
     "contacts:upgrade": "node --env-file-if-exists=.env src/manage.js contacts:upgrade",
     "contacts:keys": "node offline/manage.js keys",
     "contacts:open": "node offline/manage.js open",
-    "backup:create": "node --env-file-if-exists=.env src/manage.js backup:create",
-    "backup:archive": "node --env-file-if-exists=.env src/manage.js backup:archive",
     "bookings:purge": "node --env-file-if-exists=.env src/manage.js bookings:purge",
     "bookings:export": "node --env-file-if-exists=.env src/manage.js bookings:export",
     "admin:approval": "node --env-file-if-exists=.env src/manage.js admin:approval",

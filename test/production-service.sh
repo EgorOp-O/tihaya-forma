@@ -94,8 +94,18 @@ sudo findmnt -N "$pid" -n -o VFS-OPTIONS --target /var/lib/tihaya-forma | grep -
 
 sudo install -d -m 0700 -o tihaya-forma -g tihaya-forma /var/lib/tihaya-forma-ci-backup
 sed "s|/usr/local/bin/node|$node_bin|" deploy/manage-service.sh | sudo tee /opt/tihaya-forma/manage-service.sh >/dev/null
-sudo bash /opt/tihaya-forma/manage-service.sh backup:create /var/lib/tihaya-forma-ci-backup
-test "$(sudo find /var/lib/tihaya-forma-ci-backup -name studio.sqlite -type f | wc -l)" -eq 1
+archive=/var/lib/tihaya-forma-ci-backup/snapshot.age
+sudo bash /opt/tihaya-forma/manage-service.sh backup:archive "$archive" /etc/tihaya-forma/contacts-public.age.pub "$recipient"
+test "$(sudo head -n 1 "$archive")" = age-encryption.org/v1
+test "$(sudo find /var/lib/tihaya-forma-ci-backup -mindepth 1 -printf '%f\n')" = snapshot.age
+
+# A normal temp mount must be rejected even if the other service settings match.
+sed 's/,noswap,/,/' /opt/tihaya-forma/manage-service.sh > "$fixtures/without-noswap.sh"
+if sudo bash "$fixtures/without-noswap.sh" backup:archive "$archive.refused.age" /etc/tihaya-forma/contacts-public.age.pub "$recipient" >"$fixtures/refusal.log" 2>&1; then
+  exit 1
+fi
+grep -q 'tmpfs' "$fixtures/refusal.log"
+sudo test ! -e "$archive.refused.age"
 
 wait_for_event() {
   for _ in {1..20}; do

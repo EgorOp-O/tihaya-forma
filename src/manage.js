@@ -6,7 +6,7 @@ import { archiveRecipient, writeArchive, writeBackupArchive } from './archives.j
 import { existingApproval, createStorageKey, getOtpKey, provisionAdmin, rotateStorageKey, usernameFormat } from './auth.js';
 import { loadConfig, requireUnprivileged } from './config.js';
 import { encryptForRecipient, loadRecipient } from './contacts.js';
-import { upgradeLegacyContacts, createBackup, exportBookings, holdStorageLease, insertBooking, openDatabase, purgeBookings, transaction } from './db.js';
+import { upgradeLegacyContacts, exportBookings, holdStorageLease, insertBooking, openDatabase, purgeBookings, transaction } from './db.js';
 import { withOperatorTerminal } from './operator-terminal.js';
 
 const [action, argument, value, fingerprint] = process.argv.slice(2);
@@ -33,13 +33,8 @@ try {
   } else if (action === 'backup:archive') {
     const recipient = archiveRecipient(argument, value, fingerprint);
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
-    await writeBackupArchive(config.dataDir, getOtpKey(config), argument, recipient, loadRecipient(config));
+    await writeBackupArchive(config, getOtpKey(config), argument, recipient, loadRecipient(config));
     console.log('Зашифрованная резервная копия готова.');
-  } else if (action === 'backup:create') {
-    if (!argument) throw new Error('Использование: npm run backup:create -- <абсолютный путь к каталогу копий>.');
-    if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');
-    const path = await createBackup(config.dataDir, getOtpKey(config), argument, loadRecipient(config));
-    console.log(`Резервная копия готова: ${path}`);
   } else if (action === 'bookings:purge' || action === 'bookings:export') {
     const recipient = action === 'bookings:export' ? archiveRecipient(argument, value, fingerprint) : null;
     if (!existsSync(join(config.dataDir, 'studio.sqlite'))) throw new Error('Исходная база данных не найдена.');

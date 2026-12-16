@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, readFileSync, statfsSync } from 'node:fs';
 import { link, open, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -38,11 +37,24 @@ export async function writeArchive(destination, recipient, source) {
   }
 }
 
-export async function writeBackupArchive(dataDir, masterKey, destination, archiveKey, contactsKey) {
-  const staging = join(tmpdir(), `forma-backup-${randomUUID()}`);
+function requireArchiveMount(config) {
+  const error = new Error('Для снимка нужен изолированный tmpfs без подкачки. Используйте manage-service.sh backup:archive.');
+  if (!config.protectedCredentials || process.platform !== 'linux'
+    || process.env.TMPDIR !== '/tmp' || process.env.SQLITE_TMPDIR !== '/tmp'
+    || statfsSync('/tmp').type !== 0x01021994) throw error; // TMPFS_MAGIC
+  const mounts = readFileSync('/proc/self/mountinfo', 'utf8').split('\n')
+    .filter(line => line.split(' ')[4] === '/tmp');
+  if (mounts.length !== 1) throw error;
+  const [type, , options] = mounts[0].split(' - ')[1].split(' ');
+  if (type !== 'tmpfs' || !options?.split(',').includes('noswap')) throw error;
+}
+
+export async function writeBackupArchive(config, masterKey, destination, archiveKey, contactsKey) {
+  requireArchiveMount(config);
+  const staging = join('/tmp', `forma-backup-${randomUUID()}`);
   privateDir(staging);
   try {
-    const snapshot = await createBackup(dataDir, masterKey, staging, contactsKey);
+    const snapshot = await createBackup(config.dataDir, masterKey, staging, contactsKey);
     await writeArchive(destination, archiveKey, createReadStream(snapshot));
   } finally {
     await rm(staging, { recursive: true, force: true });

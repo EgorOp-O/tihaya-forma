@@ -303,7 +303,7 @@ export async function createBackup(dataDir, masterKey, destination, recipient = 
     closeSync(openSync(stagingFile, 'wx', 0o600));
     const source = new DatabaseSync(sourcePath, { readOnly: true, timeout: 5000, defensive: true, allowExtension: false });
     try {
-      source.exec('PRAGMA trusted_schema = OFF');
+      source.exec('PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY');
       const columns = source.prepare('PRAGMA table_info(bookings)').all();
       if (!columns.some(column => column.name === 'contact_ciphertext') || columns.some(column => column.name === 'email')) {
         throw new Error('Сначала завершите миграцию исходной базы на действующую схему.');
