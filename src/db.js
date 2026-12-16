@@ -604,6 +604,17 @@ export function activeSession(db, key, hash, ip, now = Date.now(), renew = false
   return { username: row.username, hash, idleUntil: row.idleUntil };
 }
 
+export function revokeSessions(db, signingKey, session, ip, code) {
+  if (!serverVerifiers.has(db)) throw new Error('Для отзыва сеансов нужно подтверждение.');
+  return transaction(db, () => {
+    if (activeSession(db, signingKey, session.hash, ip)?.username !== session.username) return { error: 401 };
+    const denied = verifyAction(db, session, code);
+    if (denied) return denied;
+    db.prepare('DELETE FROM sessions WHERE username = ?').run(session.username);
+    return {};
+  });
+}
+
 export function listBookings(db, vault, status, page) {
   verifyHistory(db, vault.key);
   const counts = { new: 0, confirmed: 0, declined: 0 };

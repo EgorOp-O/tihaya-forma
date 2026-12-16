@@ -5,7 +5,9 @@ bindForm('login-form', 'login-feedback', async (form, { csrf_token: csrf, ...fie
 });
 
 const dashboard = document.getElementById('dashboard');
-if (dashboard) {
+if (dashboard && !browserReady(true)) {
+  dashboard.textContent = 'Для панели нужен современный браузер с поддержкой защищённого соединения и диалоговых окон.';
+} else if (dashboard) {
   window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
   initDashboard(dashboard);
 }
@@ -80,6 +82,8 @@ function initDashboard(root) {
   }
 
   function scheduleCheck(remainingMs) {
+    document.getElementById('session-info').textContent =
+      `Активен один сеанс. До автоматического выхода около ${Math.ceil(remainingMs / 60000)} мин.`;
     clearTimeout(sessionTimer);
     sessionTimer = setTimeout(remainingMs <= 60000 ? endSession : checkSession, Math.min(60000, remainingMs));
   }
@@ -111,11 +115,15 @@ function initDashboard(root) {
   revoke.addEventListener('click', async () => {
     revoke.disabled = true;
     try {
-      await request('/api/admin/sessions/revoke', { method: 'POST', csrf });
+      const code = await askForCode('Завершить все сеансы, включая текущий?');
+      if (!code) return;
+      await request('/api/admin/sessions/revoke', { method: 'POST', csrf, body: { code } });
       channel?.postMessage('logout');
       endSession();
     } catch (error) {
-      report(error);
+      if (error.status === 403) show(feedback, error.message, true);
+      else report(error);
+    } finally {
       revoke.disabled = false;
     }
   });

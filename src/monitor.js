@@ -6,7 +6,7 @@ export function createTrafficMeter(clock = () => performance.now()) {
   let started = clock();
   const fresh = () => ({
     responses: {}, peakActive: active, aborted: 0, slow: 0, maxMs: 0,
-    authenticationRequired: 0, forbidden: 0, timedOut: 0, throttled: 0, unavailable: 0,
+    invalidInput: 0, authenticationRequired: 0, forbidden: 0, timedOut: 0, throttled: 0, unavailable: 0,
   });
   let window = fresh();
   return {
@@ -28,6 +28,10 @@ export function createTrafficMeter(clock = () => performance.now()) {
         const family = Math.trunc(res.statusCode / 100) + 'xx';
         window.responses[family] = (window.responses[family] ?? 0) + 1;
         switch (res.statusCode) {
+          case 400:
+          case 413:
+          case 415:
+          case 422: window.invalidInput++; break;
           case 401: window.authenticationRequired++; break;
           case 403: window.forbidden++; break;
           case 408: window.timedOut++; break;

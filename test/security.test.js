@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { armor, Decrypter, generateHybridIdentity, identityToRecipient } from 'age-encryption';
 import { Secret, TOTP } from 'otpauth';
-import { adminEnrollmentReady, confirmAdminAction, existingApproval, enrollmentApproval, changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
+import { acceptablePassword, adminEnrollmentReady, confirmAdminAction, existingApproval, enrollmentApproval, changeAdminPassword, createStorageKey, getOtpKey, login, provisionAdmin, readAdminName, reserveLoginAttempt, rotateStorageKey } from '../src/auth.js';
 import { archiveRecipient, writeArchive } from '../src/archives.js';
 import { loadConfig, verifyVolumeId } from '../src/config.js';
 import { upgradeLegacyContacts, openVisitorStore, activeSession, changeStatus, createBackup, insertBooking, insertPublicBooking, listBookings,
@@ -20,6 +20,12 @@ import { checkContactKey, decryptContact, generateHybridRecipient, generateRecip
 import { createBookingLimiter, createConcurrencyLimiter, createRateLimiter } from '../src/limits.js';
 import { adminLookup, bookingKey, passwordContext, passwordKey, seal, sessionKey, unseal } from '../src/secrets.js';
 import { appendHistory, verifyHistory } from '../src/history.js';
+
+async function currentCode(secret) {
+  const wait = 30000 - Date.now() % 30000;
+  if (wait < 4000) await new Promise(resolve => setTimeout(resolve, wait + 100));
+  return new TOTP({ secret: Secret.fromBase32(secret) }).generate();
+}
 
 async function temporaryDirectory(t) {
   const directory = await mkdtemp(join(tmpdir(), 'tihaya-forma-security-'));
@@ -301,7 +307,7 @@ test('switching RSA contacts to hybrid age preserves both generations through ma
     assert.equal(await login(db, next, sessionKey(next), session.ip, recovery, vault.trafficKey), null);
     const identity = { username: adminLookup(next, username), hash: session.hash, ip: session.ip, expiresAt: Date.now() + 1800000 };
     saveSession(db, sessionKey(next), identity);
-    const code = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) }).generate();
+    const code = await currentCode(credentials.otpSecret);
     assert.ok(await changeAdminPassword(db, next, sessionKey(next), identity, session.ip,
       { password: credentials.password, newPassword: 'a newly minted test password', code }));
     assert.equal(activeSession(db, sessionKey(next), identity.hash, identity.ip), null);
@@ -613,7 +619,7 @@ test('migration preserves bookings, history and login while removing plaintext c
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(db.prepare('PRAGMA table_info(bookings)').all().some(column => column.name === 'email'), false);
     assert.equal(db.prepare('SELECT count(*) AS total FROM sessions').get().total, 0);
-    const code = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) }).generate();
+    const code = await currentCode(credentials.otpSecret);
     assert.ok(await login(db, key, sessionKey(key), '127.0.0.1', { username, password: credentials.password, code }));
   } finally {
     db.close();
@@ -704,6 +710,11 @@ test('operator approval follows certificate and enrollment, confirmations commit
     saveSession(db, sessionKey(master), session);
     const now = Date.now();
     const code = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) }).generate({ timestamp: now });
+    for (const offset of [-30000, 30000]) {
+      const adjacent = new TOTP({ secret: Secret.fromBase32(credentials.otpSecret) }).generate({ timestamp: now + offset });
+      if (adjacent !== code) assert.deepEqual(transaction(db, () =>
+        confirmAdminAction(db, master, session, adjacent, now)), { error: 403 });
+    }
     const check = () => confirmAdminAction(db, master, session, code, now);
     assert.throws(() => transaction(db, () => {
       assert.equal(check(), null);
@@ -771,4 +782,13 @@ test('repeated history checks validate changed blocks, the tail and the anchor a
     verify();
     verify();
   } finally { db.close(); }
+});
+
+test('password policy counts Unicode characters and checks context on a comparison copy', () => {
+  const allowed = value => acceptablePassword(value, 'test-user');
+  assert.equal(allowed('🏺'.repeat(8)), false);
+  assert.equal(allowed('Образец длинной фразы из нескольких слов'), true);
+  assert.equal(allowed('Проект ТиХаЯ фОрМа 2026'), false);
+  assert.equal(allowed('Test_user example for the account'), false);
+  assert.equal(allowed('abc'.repeat(43)), false);
 });

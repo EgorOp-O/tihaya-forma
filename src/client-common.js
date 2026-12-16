@@ -1,3 +1,10 @@
+function browserReady(admin = false) {
+  return window.isSecureContext && typeof fetch === 'function' && typeof FormData === 'function'
+    && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    && typeof Object.fromEntries === 'function'
+    && (!admin || (typeof HTMLDialogElement !== 'undefined' && typeof HTMLDialogElement.prototype.showModal === 'function'));
+}
+
 async function request(path, { method = 'GET', body, csrf } = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -10,7 +17,10 @@ async function request(path, { method = 'GET', body, csrf } = {}) {
     throw new Error('Не удалось связаться с сервером. Попробуйте ещё раз.');
   }
   if (response.status === 204) return;
-  const data = await response.json().catch(() => ({}));
+  if (response.headers.get('content-type')?.split(';')[0].trim() !== 'application/json') {
+    throw new Error('Сервис временно недоступен. Повторите попытку позже.');
+  }
+  const data = await response.json();
   if (!response.ok) {
     const error = new Error(data.error ?? 'Запрос не выполнен. Попробуйте ещё раз.');
     error.status = response.status;
@@ -30,6 +40,10 @@ function bindForm(id, feedbackId, submit) {
   if (!form) return;
   const feedback = document.getElementById(feedbackId);
   const button = form.querySelector('button[type="submit"]');
+  if (!browserReady(id !== 'booking-form')) {
+    show(feedback, 'Откройте страницу в современном браузере через защищённое соединение.', true);
+    return;
+  }
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (button.disabled) return;
@@ -39,9 +53,10 @@ function bindForm(id, feedbackId, submit) {
       await submit(form, Object.fromEntries(new FormData(form)), feedback);
     } catch (error) {
       show(feedback, error.message, true);
-      if (form.elements.code) form.elements.code.value = '';
+      for (const field of form.querySelectorAll('input[type="password"],input[name="code"]')) field.value = '';
     } finally {
       button.disabled = false;
     }
   });
+  button.disabled = false;
 }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Тихая форма API
-  version: 3.1.0
+  version: 4.0.0
   description: >-
     API каталога и записи на мастер-классы. Административные операции выполняются через закрытый доступ.
     Допускаются только перечисленные параметры запроса, каждый не более одного раза.
@@ -335,7 +335,7 @@ paths:
               required: [password, newPassword, code]
               properties:
                 password: {type: string, format: password, minLength: 1, maxLength: 128}
-                newPassword: {type: string, format: password, minLength: 16, maxLength: 128}
+                newPassword: {type: string, description: 'Без названия студии, домена и логина длиной от четырёх букв или цифр', format: password, minLength: 16, maxLength: 128}
                 code: {type: string, pattern: '^[0-9]{6}$'}
       responses:
         '204': {description: 'Пароль изменён, сеансы завершены'}
@@ -357,11 +357,23 @@ paths:
       parameters:
         - $ref: '#/components/parameters/Origin'
         - $ref: '#/components/parameters/Csrf'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: {$ref: '#/components/schemas/ActionCode'}
       responses:
         '204': {description: Сеансы завершены}
-        '400':
-          description: Запрос на отзыв сеансов должен иметь пустое тело
-          content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+        '400': {$ref: '#/components/responses/BadJson'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '422': {$ref: '#/components/responses/Validation'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
@@ -407,7 +419,7 @@ components:
       type: string
       pattern: '^[0-9]{6}$'
       writeOnly: true
-      description: Новый одноразовый код TOTP для одной операции. Код входа и резервные коды не подходят.
+      description: Новый код TOTP для одной операции в текущем 30-секундном интервале. Код входа и резервные коды не подходят.
     RemainingMs:
       type: integer
       minimum: 0

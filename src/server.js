@@ -1,12 +1,13 @@
+import { writeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { checkApiQuery, readJson, RequestError } from './api-input.js';
 import { startMonitoring } from './monitor.js';
 import { canonicalIp, loadConfig, requireUnprivileged } from './config.js';
-import { activeSession, changeStatus, holdStorageLease, openVisitorStore, listBookings, openDatabase, releaseContact, statuses } from './db.js';
+import { activeSession, changeStatus, holdStorageLease, openVisitorStore, listBookings, openDatabase, releaseContact, revokeSessions, statuses } from './db.js';
 import { loadRecipient } from './contacts.js';
-import { adminEnrollmentReady, confirmAdminAction, changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
+import { acceptablePassword, adminEnrollmentReady, confirmAdminAction, changeAdminPassword, cookie, csrfMatches, currentSession, formTokenMatches, getOtpKey, issueFormToken, login,
   otpFormat, readAdminName, recoveryFormat, reserveLoginAttempt, usernameFormat } from './auth.js';
 import { createBookingLimiter, createConcurrencyLimiter, createRateLimiter, networkKey } from './limits.js';
 import { scopedRef, sessionKey } from './secrets.js';
@@ -15,6 +16,15 @@ import { clientIdentity } from './proxy.js';
 import { apiRouteMethods } from './api-routes.js';
 import { assets, appScript, adminScript } from './assets.js';
 import * as views from './views.js';
+
+// Terminate after a fatal failure. Never include request data or arbitrary exception messages.
+function fatal(origin) {
+  try {
+    writeSync(2, JSON.stringify({ event: 'fatal_error', at: new Date().toISOString(), origin }) + '\n');
+  } finally { process.exit(1); }
+}
+process.on('uncaughtException', () => fatal('exception'));
+process.on('unhandledRejection', () => fatal('rejection'));
 
 const config = loadConfig();
 requireUnprivileged(config);
@@ -191,6 +201,18 @@ async function publicApi(req, res, path, ip) {
   throw new RequestError(404, 'Ресурс не найден.');
 }
 
+function requireConfirmation(res, result, session) {
+  if (result.error === 429) enforceQuota(res, result.retryAfter, undefined, 'admin_confirmation');
+  if (result.error === 403 || result.error === 401) {
+    audit('admin_confirmation_failed', { actorRef: session.username });
+    if (result.error === 401) {
+      clearAdminBrowser(res);
+      throw new RequestError(401, 'Войдите в панель администратора.');
+    }
+    throw new RequestError(403, 'Код неверен или уже использован. Дождитесь следующего кода.');
+  }
+}
+
 async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/login') {
     requireMethod(req, res, 'POST');
@@ -239,6 +261,9 @@ async function adminApi(req, res, path, query, ip) {
         newPassword === password || typeof code !== 'string' || !otpFormat.test(code)) throw inputError();
     if (verifyingPassword) enforceQuota(res, 2);
     const name = readAdminName(db, otpKey, session.username);
+    if (!acceptablePassword(newPassword, name)) {
+      throw inputError('Используйте от 16 до 128 символов без логина, названия студии и домена проекта.');
+    }
     const ref = scopedRef(vault.trafficKey, 'login-user', name);
     const source = scopedRef(vault.trafficKey, 'login-source', networkKey(ip));
     enforceQuota(res, reserveLoginAttempt(db, source, ref), undefined, 'admin_password');
@@ -261,11 +286,13 @@ async function adminApi(req, res, path, query, ip) {
   if (path === '/api/admin/logout' || path === '/api/admin/sessions/revoke') {
     requireMethod(req, res, 'POST');
     requireCsrf(req, session);
-    requireEmptyBody(req);
     if (path.endsWith('/revoke')) {
-      db.prepare('DELETE FROM sessions WHERE username = ?').run(session.username);
+      const { code } = await readJson(req, res, ['code']);
+      if (typeof code !== 'string' || !otpFormat.test(code)) throw inputError('Нужен новый код из приложения.');
+      requireConfirmation(res, revokeSessions(db, sessionIntegrityKey, session, ip, code), session);
       audit('admin_sessions_revoked', { actorRef: session.username });
     } else {
+      requireEmptyBody(req);
       db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.hash);
       audit('admin_logout');
     }
@@ -295,15 +322,7 @@ async function adminApi(req, res, path, query, ip) {
     const result = contactRequest
       ? releaseContact(db, vault, sessionIntegrityKey, parts[4], version, session, ip, Date.now(), code)
       : changeStatus(db, vault, sessionIntegrityKey, parts[4], status, version, session, ip, code);
-    if (result.error === 429) enforceQuota(res, result.retryAfter, undefined, 'admin_confirmation');
-    if (result.error === 403 || result.error === 401) {
-      audit('admin_confirmation_failed', { actorRef: session.username });
-      if (result.error === 401) {
-        clearAdminBrowser(res);
-        throw new RequestError(401, 'Войдите в панель администратора.');
-      }
-      throw new RequestError(403, 'Код неверен или уже использован. Дождитесь следующего кода.');
-    }
+    requireConfirmation(res, result, session);
     if (result.error === 404) throw new RequestError(404, 'Заявка не найдена.');
     if (result.error === 409) throw new RequestError(409, 'Заявка уже изменилась. Обновите список.');
     if (contactRequest) {
@@ -360,8 +379,8 @@ function sendAsset(req, res, asset) {
 }
 
 function reportError(error, requestId) {
-  console.error(JSON.stringify({ event: 'server_error', requestId, code: error?.code ?? error?.name,
-    stack: String(error?.stack ?? '').split('\n').filter(line => /^\s+at /.test(line)).slice(0, 12) }));
+  const code = typeof error?.code === 'string' && /^E[A-Z_0-9]{1,48}$/.test(error.code) ? error.code : 'UNEXPECTED';
+  console.error(JSON.stringify({ event: 'server_error', at: new Date().toISOString(), requestId, code }));
 }
 
 async function handle(req, res) {
@@ -522,10 +541,6 @@ for (const server of listeners) {
   }
 }
 
-process.on('unhandledRejection', error => {
-  reportError(error);
-  process.exit(1);
-});
 if (config.production && process.platform !== 'win32') {
   process.on('SIGHUP', () => {
     try {

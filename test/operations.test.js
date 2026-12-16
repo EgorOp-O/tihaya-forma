@@ -1,11 +1,35 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { checkApiQuery, decodeObject, readJson } from '../src/api-input.js';
 import { createConcurrencyLimiter } from '../src/limits.js';
 import { createTrafficMeter } from '../src/monitor.js';
 import { checkPublicPages } from '../deploy/public-check.js';
+
+test('browser forms enable submission only after their required features are available', () => {
+  const common = readFileSync(new URL('../src/client-common.js', import.meta.url), 'utf8');
+  function simulate(id, secure, dialog) {
+    const button = { disabled: true };
+    const feedback = { hidden: true, classList: { toggle() {} } };
+    const form = { querySelector: () => button, addEventListener() {} };
+    const context = {
+      window: { isSecureContext: secure }, fetch, FormData, AbortSignal,
+      HTMLDialogElement: dialog ? class { showModal() {} } : undefined,
+      document: { getElementById: name => name === id ? form : feedback },
+    };
+    runInNewContext(common, context);
+    context.bindForm(id, 'feedback', () => {});
+    assert.equal(button.disabled, !feedback.hidden);
+    return !button.disabled;
+  }
+  assert.equal(simulate('booking-form', true, false), true);
+  assert.equal(simulate('booking-form', false, false), false);
+  assert.equal(simulate('login-form', true, false), false);
+  assert.equal(simulate('login-form', true, true), true);
+});
 
 test('work limits are independent, bounded per network and release each slot only once', () => {
   const booking = createConcurrencyLimiter(1, 2);
@@ -85,7 +109,14 @@ test('monitor counts completions and disconnects once across minute boundaries',
   assert.equal(second.throttled, 1);
   assert.equal(second.aborted, 0);
   assert.equal(second.slow, 1);
-  assert.equal(meter.snapshot().throttled, 0);
+  for (const statusCode of [400, 413, 415, 422]) {
+    const invalid = Object.assign(new EventEmitter(), { writableFinished: true, statusCode });
+    meter.track(invalid);
+    invalid.emit('finish');
+  }
+  const third = meter.snapshot();
+  assert.equal(third.invalidInput, 4);
+  assert.equal(third.throttled, 0);
 });
 
 test('watch checks public content, rejects errors and emits only fixed metadata', async () => {

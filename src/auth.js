@@ -225,7 +225,7 @@ function consumeSecondFactor(db, key, ref, admin, code, timestamp, recovery) {
       .run(ref, digest, tag).changes === 1;
   }
   const otp = new TOTP({ secret: Secret.fromBase32(unseal(admin.otp_ciphertext, ref, key)) });
-  const delta = otp.validate({ token: code, window: 1, timestamp });
+  const delta = otp.validate({ token: code, window: 0, timestamp });
   if (delta === null) return false;
   const step = Math.floor(timestamp / (otp.period * 1000)) + delta;
   return db.prepare('UPDATE admins SET last_step = ? WHERE username = ? AND last_step < ? AND password_ciphertext = ?')
@@ -305,8 +305,19 @@ export async function login(db, otpKey, sessionKey, ip, { username, password, co
   });
 }
 
+// A comparison copy is used only for the policy. The KDF always gets the original string.
+export function acceptablePassword(value, username) {
+  if (typeof value !== 'string' || value.length > 128 || !value.isWellFormed() || [...value].length < 16) return false;
+  const compact = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const candidate = compact(value);
+  const account = compact(username);
+  if (account.length >= 4 && candidate.includes(account)) return false;
+  return !['тихаяформа', 'tihayaforma', 'tikhayaforma', 'carolparolorla'].some(word => candidate.includes(word));
+}
+
 export async function changeAdminPassword(db, key, signingKey, session, ip, { password, newPassword, code }) {
   const ref = session.username;
+  if (password === newPassword || !acceptablePassword(newPassword, readAdminName(db, key, ref))) return false;
   const admin = db.prepare('SELECT * FROM admins WHERE username = ?').get(ref);
   if (!(await passwordMatches(key, ref, admin, password))) return false;
   const salt = randomBytes(16).toString('hex');

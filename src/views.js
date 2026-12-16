@@ -77,7 +77,7 @@ export function booking(workshops, selected, csrf) {
       <label>Количество участников<select name="guests" required><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
       <label>Пожелания <span class="muted">(необязательно)</span><textarea name="comment" rows="3" maxlength="500" placeholder="Например, удобно прийти в субботу"></textarea></label>
       <label class="checkbox"><input name="consent" type="checkbox" required><span>Я согласен на <a href="/privacy">обработку данных</a> для записи.</span></label>
-      <button class="button" type="submit">Отправить заявку ${arrow}</button><p class="feedback" id="booking-feedback" role="status" tabindex="-1" hidden></p>
+      <button class="button" type="submit" disabled>Отправить заявку ${arrow}</button><p class="feedback" id="booking-feedback" role="status" tabindex="-1" hidden></p>
       <noscript><p>Для отправки заявки включите JavaScript.</p></noscript>
     </form><aside class="booking-aside"><h2>Как это работает</h2><ol><li>Вы выбираете занятие и заполняете форму тестовыми данными.</li><li>После отправки на странице появится номер заявки.</li><li>Администратор сможет подтвердить или отклонить заявку.</li></ol></aside></div></section>`);
 }
@@ -96,7 +96,7 @@ export function admin(session, csrf) {
     <form id="login-form" class="form-panel" action="/api/admin/login" method="post"><input type="hidden" name="csrf_token" value="${escape(csrf)}"><label>Логин<input name="username" autocomplete="username" autocapitalize="none" minlength="3" maxlength="32" required></label>
     <label>Пароль<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
     <label>Код из приложения или код восстановления<input name="code" autocapitalize="none" autocomplete="one-time-code" pattern="(?:[0-9]{6}|(?:[A-Za-z0-9_]|-){27})" maxlength="27" required></label>
-    <button class="button" type="submit">Войти ${arrow}</button><p class="feedback" id="login-feedback" role="status" hidden></p><noscript><p>Для входа включите JavaScript.</p></noscript></form></section>`, true);
+    <button class="button" type="submit" disabled>Войти ${arrow}</button><p class="feedback" id="login-feedback" role="status" hidden></p><noscript><p>Для входа включите JavaScript.</p></noscript></form></section>`, true);
   return layout('Заявки', '/admin', `<section id="dashboard" class="wrap page dashboard" data-csrf="${escape(session.csrf)}">
     <dialog id="action-dialog" aria-labelledby="action-title" aria-describedby="action-description">
       <form class="form-panel" method="dialog" autocomplete="off">
@@ -113,11 +113,13 @@ export function admin(session, csrf) {
     <div class="admin-controls"><label>Статус заявки<select id="status-filter"><option value="">Все статусы</option><option value="new">Новые</option><option value="confirmed">Подтверждённые</option><option value="declined">Отклонённые</option></select></label></div>
     <p class="feedback" id="admin-feedback" role="status" hidden></p><div id="bookings-list"></div>
     <details class="form-panel account-settings"><summary>Безопасность аккаунта</summary>
+      <p id="session-info"></p>
       <form id="password-form" action="/api/admin/password" method="post">
         <label>Текущий пароль<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
         <label>Новый пароль<input name="newPassword" type="password" autocomplete="new-password" minlength="16" maxlength="128" required></label>
         <label>Новый код из приложения<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
-        <button type="submit" class="button secondary">Сменить пароль и выйти</button>
+        <p>Используйте 16–128 символов. Не включайте в пароль логин, название студии или домен проекта.</p>
+        <button type="submit" class="button secondary" disabled>Сменить пароль и выйти</button>
       </form>
       <button id="revoke-sessions" type="button" class="button secondary">Завершить все сеансы</button>
       <p class="feedback" id="password-feedback" role="status" hidden></p>
