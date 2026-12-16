@@ -32,7 +32,7 @@ export function loadTls(config, now = Date.now(), admin = false) {
   const matches = isIP(host) ? leaf.checkIP(host) : leaf.checkHost(host, { subject: 'never', partialWildcards: false });
   if (!matches) throw new Error(admin ? 'TLS-сертификат не соответствует ADMIN_ORIGIN.' : 'TLS-сертификат не соответствует APP_ORIGIN.');
   if (!leaf.checkPrivateKey(createPrivateKey(key))) throw new Error('TLS-ключ не соответствует сертификату.');
-  const options = { cert, key, minVersion: 'TLSv1.2', ciphers };
+  const options = { cert, key, minVersion: admin ? 'TLSv1.3' : 'TLSv1.2', ciphers };
   if (admin) {
     assertPrivateLocation(config.adminCa);
     const ca = readFileSync(config.adminCa);

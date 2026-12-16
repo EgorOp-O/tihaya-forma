@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic application and backup checks
+Description=Periodic HTTPS, certificate and storage checks
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=15min

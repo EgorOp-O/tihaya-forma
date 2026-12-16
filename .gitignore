@@ -27,6 +27,5 @@ credentials/
 backups/
 *.log
 coverage/
-offline/pull.json
 *.dpapi
 __pycache__/

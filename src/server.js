@@ -12,7 +12,7 @@ import { scopedRef, sessionKey } from './secrets.js';
 import { adminClientAllowed, loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
 import { apiRouteMethods } from './api-routes.js';
-import { assets, appScript } from './assets.js';
+import { assets, appScript, adminScript } from './assets.js';
 import * as views from './views.js';
 
 const config = loadConfig();
@@ -31,12 +31,15 @@ const formKey = sessionKey(otpKey);
 const sessionIntegrityKey = randomBytes(32);
 const limit = 4096;
 const jsonDecoder = new TextDecoder('utf-8', { fatal: true });
-const csp = [
-  "default-src 'none'", `script-src '${appScript.integrity}'`, "style-src 'self'", "img-src 'self'", "connect-src 'self'",
+const scriptPolicy = script => [
+  "default-src 'none'", `script-src '${script.integrity}'`, "style-src 'self'", "img-src 'self'", "connect-src 'self'",
   "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "worker-src 'none'",
   "object-src 'none'", "frame-src 'none'", "media-src 'none'", "manifest-src 'self'",
   "require-trusted-types-for 'script'", "trusted-types 'none'",
 ].join('; ');
+const csp = scriptPolicy(appScript);
+const privateCsp = scriptPolicy(adminScript);
+const panelAssets = new Set([adminScript.path, '/assets/style.css', '/assets/favicon.png', '/favicon.ico']);
 const bookingId = /^[a-f0-9]{16}$/;
 const takeBookingAttempt = createBookingLimiter();
 const takePublicRequest = createRateLimiter({ interval: 10000, maxTotal: 1200, perNetwork: 120 });
@@ -436,11 +439,12 @@ async function handle(req, res) {
     requestCounts[family] = (requestCounts[family] ?? 0) + 1;
   });
   try {
-    const adminPath = path === '/admin' || path === '/api/admin' || path.startsWith('/api/admin/');
+    const adminPath = path === '/admin' || path === adminScript.path || path === '/api/admin' || path.startsWith('/api/admin/');
     const privateAccess = privateListener(req);
     const ip = clientIdentity(config, req, privateAccess);
     if (!ip) throw new RequestError(adminPath ? 404 : 403, 'Доступ запрещён.');
-    const allowedAdmin = adminPath && adminBrowserAllowed(req) && (config.production
+    if (privateAccess && !adminPath && !panelAssets.has(path)) throw new RequestError(404, 'Ресурс не найден.');
+    const allowedAdmin = (adminPath || privateAccess) && adminBrowserAllowed(req) && (config.production
       ? privateAccess && ip === '127.0.0.1' && adminClientAllowed(config, req.socket)
       : config.adminAddressAllowed(ip));
     if (config.production) {
@@ -451,8 +455,12 @@ async function handle(req, res) {
     if (target.length > 2048 || !/^\/[A-Za-z0-9._/-]*$/.test(rawPath) || rawPath.startsWith('//')
       || /[^\x21-\x7e]/.test(target)) throw new RequestError(404, 'Ресурс не найден.');
     const query = new URLSearchParams(index < 0 ? '' : target.slice(index + 1));
-    if (adminPath && !allowedAdmin) {
+    if ((adminPath || privateAccess) && !allowedAdmin) {
       throw new RequestError(404, 'Ресурс не найден.');
+    }
+    if (allowedAdmin) {
+      res.setHeader('Content-Security-Policy', privateCsp);
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
     }
     if (req.headersDistinct.upgrade) throw new RequestError(400, 'Переключение протокола не поддерживается.');
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) requireEmptyBody(req);
@@ -480,6 +488,10 @@ async function handle(req, res) {
       return html(res, 200, views.booking(visitors.workshops(), query.get('workshop'), csrf));
     }
     if (utilities.has(path)) return publicUtility(res, path);
+    if (path === adminScript.path) {
+      const client = assets.get(path);
+      return send(res, 200, client.type, client.body);
+    }
     const asset = assets.get(path);
     if (asset) return sendAsset(req, res, asset);
     const render = pages.get(path);

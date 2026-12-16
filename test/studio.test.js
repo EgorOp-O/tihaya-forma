@@ -165,12 +165,19 @@ async function bookingFlow(t, offline) {
     const write = (method, body, headers = bookingForm) => ({ method, body: JSON.stringify(body),
       headers: { Origin: origin, 'Content-Type': 'application/json', ...headers } });
 
-    const script = await request('/assets/app.js');
-    assert.equal(script.status, 200);
-    const hash = `sha384-${createHash('sha384').update(Buffer.from(await script.arrayBuffer())).digest('base64')}`;
+    const scripts = new Map();
+    for (const src of ['/assets/app.js', '/admin/client.js']) {
+      const script = await request(src);
+      assert.equal(script.status, 200);
+      const body = await script.text();
+      assert.equal(body.includes('/api/admin/login'), src === '/admin/client.js');
+      scripts.set(src, `sha384-${createHash('sha384').update(body).digest('base64')}`);
+    }
     for (const path of ['/', '/workshops', '/studio', '/booking', '/privacy', '/admin']) {
       const response = await request(path);
       assert.equal(response.status, 200, path);
+      const src = path === '/admin' ? '/admin/client.js' : '/assets/app.js';
+      const hash = scripts.get(src);
       const policy = response.headers.get('content-security-policy');
       assert.equal(policy.split('; ').find(directive => directive.startsWith('script-src ')), `script-src '${hash}'`);
       assert.match(policy, /frame-ancestors 'none'/);
@@ -178,7 +185,7 @@ async function bookingFlow(t, offline) {
       assert.match(policy, /trusted-types 'none'/);
       const page = await response.text();
       assert.match(page, /<html lang="ru">/);
-      assert.ok(page.includes(`<script type="module" src="/assets/app.js" integrity="${hash}"></script>`));
+      assert.ok(page.includes(`<script type="module" src="${src}" integrity="${hash}"></script>`));
     }
     assert.equal((await request('/admin', { headers: { 'Sec-Fetch-Site': 'none' } })).status, 200);
     const catalog = await contractResponse(await request('/api/workshops'), 'GET', '/api/workshops', 200);
@@ -643,6 +650,10 @@ test('production HTTPS exposes public pages and closes admin routes without priv
     Object.assign(client, { endpoint: adminOrigin });
     const loginPage = await request('/admin', client);
     assert.equal(loginPage.status, 200);
+    assert.equal((await request('/admin/client.js', client)).status, 200);
+    assert.equal((await request('/assets/style.css', client)).status, 200);
+    assert.equal((await request('/booking', client)).status, 404);
+    assert.equal((await request('/admin/client.js')).status, 404);
     assert.equal((await request('/api/admin/bookings', client)).status, 401);
     const otp = new TOTP({ secret: Secret.fromBase32(admin.otpSecret) });
     const [loginCode, viewCode, changeCode] = await actionCodes(otp);

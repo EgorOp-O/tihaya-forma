@@ -28,10 +28,10 @@ function verifyAction(db, session, code) {
 }
 
 const serverTables = new Map([
-  ['workshops', 'r'], ['bookings', 'ri'], ['admins', 'r'], ['sessions', 'rid'],
-  ['login_budgets', 'rid'], ['booking_sources', 'rid'], ['booking_retries', 'rid'],
+  ['workshops', 'r'], ['bookings', 'r'], ['admins', 'r'], ['sessions', 'rid'],
+  ['login_budgets', 'rid'],
   ['protected_state', 'ri'], ['contact_reads', 'rid'], ['recovery_codes', 'rd'],
-  ['key_verifier', 'r'], ['booking_history', 'ri'],
+  ['booking_history', 'ri'],
 ]);
 const serverUpdates = new Map([
   ['bookings', new Set(['status', 'version', 'integrity_tag'])],

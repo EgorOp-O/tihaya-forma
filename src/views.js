@@ -1,4 +1,4 @@
-import { appScript } from './assets.js';
+import { appScript, adminScript } from './assets.js';
 
 const art = {
   wheel: { file: 'wheel', alt: 'Глиняные чаши на столе в мастерской' },
@@ -12,18 +12,20 @@ const wordmark = `<a class="wordmark" href="/" aria-label="Тихая форма
 const arrow = '<span class="arrow" aria-hidden="true">↗</span>';
 
 function layout(title, path, body, admin = false) {
+  const script = admin ? adminScript : appScript;
+  const logo = admin ? wordmark.replace('href="/"', 'href="/admin"').replace('главная', 'заявки') : wordmark;
   const links = nav.map(([href, label]) => `<a href="${href}"${href === path ? ' aria-current="page"' : ''}>${label}</a>`).join('');
   return `<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f6f2e9"><meta name="description" content="Тихая форма — камерная студия керамики в Минске.">
 <title>${title ? `${title} · ` : ''}Тихая форма${title ? '' : ' — студия керамики в Минске'}</title>
-<link rel="icon" href="/assets/favicon.png"><link rel="stylesheet" href="/assets/style.css"><script type="module" src="${appScript.path}" integrity="${appScript.integrity}"></script>
+<link rel="icon" href="/assets/favicon.png"><link rel="stylesheet" href="/assets/style.css"><script type="module" src="${script.path}" integrity="${script.integrity}"></script>
 </head><body><a class="skip" href="#content">К содержанию</a>
-<header class="top"><div class="wrap top-inner">${wordmark}${admin
-    ? '<a class="admin-back" href="/">← На сайт</a>'
+<header class="top"><div class="wrap top-inner">${logo}${admin
+    ? '<span class="admin-back">Закрытая панель</span>'
     : `<nav aria-label="Основное меню">${links}</nav><a class="button top-cta" href="/booking">Записаться ${arrow}</a>`}</div></header>
 <main id="content">${body}</main>
-<footer class="footer"><div class="wrap foot-inner">${wordmark}<p>Студия керамики · Минск</p><a href="/privacy">Обработка данных</a></div></footer>
+<footer class="footer"><div class="wrap foot-inner">${logo}<p>Студия керамики · Минск</p>${admin ? '' : '<a href="/privacy">Обработка данных</a>'}</div></footer>
 </body></html>`;
 }
 

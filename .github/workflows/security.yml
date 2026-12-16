@@ -24,7 +24,7 @@ jobs:
           git ls-files -z | while IFS= read -r -d '' path; do
             case "$path" in
               .env.example|deploy/production.env.example) ;;
-              offline/pull.json|*.dpapi|*.env|*.env.*|*.key|*.key.pending|*.pem|*.cred|*.csr|*.srl|*.der|*.jks|*.keystore|*.p12|*.pfx|*.p8|*.jwe|*.age|*.secret|*.sqlite*|*.db|*.db-*|*.bak|*.log|*/node_modules/*|node_modules/*|*/backups/*|backups/*|*/secrets/*|secrets/*|*/credentials/*|credentials/*)
+              *.dpapi|*.env|*.env.*|*.key|*.key.pending|*.pem|*.cred|*.csr|*.srl|*.der|*.jks|*.keystore|*.p12|*.pfx|*.p8|*.jwe|*.age|*.secret|*.sqlite*|*.db|*.db-*|*.bak|*.log|*/node_modules/*|node_modules/*|*/backups/*|backups/*|*/secrets/*|secrets/*|*/credentials/*|credentials/*)
                 printf 'Private file tracked by Git: %s\n' "$path" >&2
                 exit 1
                 ;;
