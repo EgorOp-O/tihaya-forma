@@ -11,6 +11,7 @@ import { responseBody } from '../src/api-output.js';
 import { encryptForRecipient, fingerprint } from '../src/contacts.js';
 import { createConcurrencyLimiter } from '../src/limits.js';
 import { createTrafficMeter } from '../src/monitor.js';
+import { loadConfig } from '../src/config.js';
 import { checkPublicPages } from '../deploy/public-check.js';
 import { appScript, adminScript, stylesheet, assets, scriptPolicy, verixEnabled, verixSdk } from '../src/assets.js';
 import { admin, booking, catalog, home, privacy, studio } from '../src/views.js';
@@ -127,12 +128,14 @@ test('browser forms enable submission only after their required features are ava
 });
 
 test('VERIX SDK is pinned and restricted to the deployed homepage', () => {
-  const origin = new URL(verixSdk.siteOrigin);
-  assert.equal(verixEnabled({ production: true, origin }), true);
-  assert.equal(verixEnabled({ production: false, origin }), false);
-  assert.equal(verixEnabled({ production: true, origin: new URL('https://studio.example.net') }), false);
+  assert.equal(verixEnabled({ production: true, verixSdkEnabled: true }), true);
+  assert.equal(verixEnabled({ production: false, verixSdkEnabled: true }), false);
+  assert.equal(verixEnabled({ production: true, verixSdkEnabled: false }), false);
+  assert.equal(loadConfig({}).verixSdkEnabled, false);
+  assert.throws(() => loadConfig({ VERIX_SDK_ENABLED: '1' }), /VERIX_SDK_ENABLED/);
+  assert.throws(() => loadConfig({ VERIX_SDK_ENABLED: 'yes' }), /VERIX_SDK_ENABLED/);
   const page = home([], true);
-  const tag = `<script src="${verixSdk.path}" data-site-id="${verixSdk.siteId}" data-config-url="${verixSdk.configUrl}" integrity="${verixSdk.integrity}" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>`;
+  const tag = `<script src="${verixSdk.path}" data-site-id="${verixSdk.siteId}" data-domain="${verixSdk.siteDomain}" data-config-url="${verixSdk.configUrl}" integrity="${verixSdk.integrity}" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>`;
   assert.ok(page.includes(tag + '\n</body>'));
   for (const other of [home([]), booking([], null, 'test'), admin(null, 'test'), catalog([]), studio()]) {
     assert.ok(!other.includes(verixSdk.path));

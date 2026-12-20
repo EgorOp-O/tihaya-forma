@@ -67,6 +67,11 @@ export function loadConfig(env = process.env) {
   const mode = env.APP_MODE ?? 'local';
   if (!['local', 'production'].includes(mode)) throw new Error('Проверьте APP_MODE.');
   const production = mode === 'production';
+  const verixSdkEnabled = env.VERIX_SDK_ENABLED === '1';
+  if ((env.VERIX_SDK_ENABLED !== undefined && !['0', '1'].includes(env.VERIX_SDK_ENABLED))
+      || (verixSdkEnabled && !production)) {
+    throw new Error('VERIX_SDK_ENABLED требует production и значение 0 или 1.');
+  }
   const rawOrigin = env.APP_ORIGIN ?? (production ? '' : 'http://127.0.0.1:3000');
   const origin = URL.parse(rawOrigin);
   if (!origin || rawOrigin !== origin.origin || (production
@@ -171,7 +176,7 @@ export function loadConfig(env = process.env) {
     for (const file of new Set([env.TLS_CERT_FILE, tlsKey, adminTlsCert, adminTlsKey])) assertPrivateLocation(file);
   }
   return Object.freeze({ production, origin, adminOrigin, adminPort, adminIp, adminApproval, adminAddressAllowed, trustedProxy, adminCa, adminCertFingerprint, bind, dataDir,
-    securityContact, hstsPreload: env.HSTS_PRELOAD === '1', catalogOrigins,
+    securityContact, hstsPreload: env.HSTS_PRELOAD === '1', catalogOrigins, verixSdkEnabled,
     port, adminTlsCert, adminTlsKey,
     peerConnections: bounded(env, 'PEER_CONNECTIONS', 64, 8, 512),
     maxConnections: bounded(env, 'MAX_CONNECTIONS', 512, 64, 2048),

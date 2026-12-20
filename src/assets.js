@@ -49,7 +49,7 @@ export const appScript = script('/assets/app.js', '../public/app.js', true);
 export const adminScript = script('/admin/client.js', './client-admin.js', false);
 
 export const verixSdk = Object.freeze({
-  siteOrigin: 'https://carolparolorla.kz.ci',
+  siteDomain: 'carolparolorla.kz.ci',
   siteId: '434548e4-1247-4cd4-a2a3-b6866148b7be',
   path: 'https://weedooo.ru/sdk/v1.0.0/sdk.js',
   integrity: 'sha384-JjnMXpmYQTp3mOF7/KOBVlh+uLuMi0nun5p3BKB7Au+xbPngikOvN59uq2VFqDAw',
@@ -57,7 +57,7 @@ export const verixSdk = Object.freeze({
 });
 
 export function verixEnabled(config) {
-  return config.production && config.origin.origin === verixSdk.siteOrigin;
+  return config.production && config.verixSdkEnabled;
 }
 
 export function scriptPolicy(script, includeVerix = false) {

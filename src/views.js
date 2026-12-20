@@ -26,7 +26,7 @@ function layout(title, path, body, admin = false, includeVerix = false) {
     : `<nav aria-label="Основное меню">${links}</nav><a class="button top-cta" href="/booking">Записаться ${arrow}</a>`}</div></header>
 <main id="content">${body}</main>
 <footer class="footer"><div class="wrap foot-inner">${logo}<p>Студия керамики · Минск</p>${admin ? '' : '<a href="/privacy">Обработка данных</a>'}</div></footer>
-${includeVerix ? `<script src="${verixSdk.path}" data-site-id="${verixSdk.siteId}" data-config-url="${verixSdk.configUrl}" integrity="${verixSdk.integrity}" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>\n` : ''}</body></html>`;
+${includeVerix ? `<script src="${verixSdk.path}" data-site-id="${verixSdk.siteId}" data-domain="${verixSdk.siteDomain}" data-config-url="${verixSdk.configUrl}" integrity="${verixSdk.integrity}" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>\n` : ''}</body></html>`;
 }
 
 function cards(workshops, headingTag = 'h3') {
