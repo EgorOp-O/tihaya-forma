@@ -15,7 +15,7 @@ import { adminClientAllowed, loadTls } from './tls.js';
 import { clientIdentity } from './proxy.js';
 import { adminResource, apiFetchAllowed, canonicalPath, resolveApiRoute } from './api-routes.js';
 import { responseBody } from './api-output.js';
-import { assets, appScript, adminScript, stylesheet } from './assets.js';
+import { assets, appScript, adminScript, stylesheet, scriptPolicy, verixEnabled } from './assets.js';
 import * as views from './views.js';
 
 // Terminate after a fatal failure. Never include request data or arbitrary exception messages.
@@ -42,15 +42,10 @@ const offlineContacts = config.production || Boolean(vault.recipient);
 // Form retries survive restarts. Administrative sessions do not.
 const formKey = sessionKey(otpKey);
 const sessionIntegrityKey = randomBytes(32);
-const scriptPolicy = script => [
-  "default-src 'none'", `script-src '${script.integrity}'`, "style-src 'self'", "img-src 'self'", "connect-src 'self'",
-  "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'", "worker-src 'none'",
-  "object-src 'none'", "frame-src 'none'", "media-src 'none'", "manifest-src 'self'",
-  "script-src-attr 'none'", "style-src-attr 'none'",
-  "require-trusted-types-for 'script'", "trusted-types 'none'",
-].join('; ');
 const csp = scriptPolicy(appScript);
 const privateCsp = scriptPolicy(adminScript);
+const includeVerix = verixEnabled(config);
+const homeCsp = includeVerix ? scriptPolicy(appScript, true) : csp;
 const panelAssets = new Set([adminScript.path, stylesheet.path, '/assets/style.css', '/assets/favicon.png', '/favicon.ico']);
 const takeBookingAttempt = createBookingLimiter();
 const takePublicRequest = createRateLimiter({ interval: 10000, maxTotal: 1200, perNetwork: 120 });
@@ -340,8 +335,8 @@ function clearAdminBrowser(res) {
 }
 
 const pages = new Map([
-  ['/', () => views.home(visitors.workshops())], ['/workshops', () => views.catalog(visitors.workshops())],
-  ['/studio', views.studio], ['/privacy', views.privacy],
+  ['/', () => views.home(visitors.workshops(), includeVerix)], ['/workshops', () => views.catalog(visitors.workshops())],
+  ['/studio', views.studio], ['/privacy', () => views.privacy(includeVerix)],
 ]);
 
 const utilities = new Set(['/healthz', '/robots.txt', '/.well-known/security.txt']);
@@ -480,7 +475,11 @@ async function handle(req, res) {
     const asset = assets.get(path);
     if (asset) return sendAsset(req, res, asset);
     const render = pages.get(path);
-    if (render) return html(res, 200, render(query));
+    if (render) {
+      const body = render(query);
+      if (path === '/') res.setHeader('Content-Security-Policy', homeCsp);
+      return html(res, 200, body);
+    }
     return html(res, 404, views.notFound());
   } catch (error) {
     if (res.destroyed || res.headersSent) return;

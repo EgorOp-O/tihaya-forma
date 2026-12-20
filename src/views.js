@@ -1,4 +1,4 @@
-import { appScript, adminScript, stylesheet } from './assets.js';
+import { appScript, adminScript, stylesheet, verixSdk } from './assets.js';
 
 const art = {
   wheel: { file: 'wheel', alt: 'Глиняные чаши на столе в мастерской' },
@@ -11,7 +11,7 @@ const escape = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;
 const wordmark = `<a class="wordmark" href="/" aria-label="Тихая форма — главная"><span class="brand-mark" aria-hidden="true"><i></i></span><span>тихая форма</span></a>`;
 const arrow = '<span class="arrow" aria-hidden="true">↗</span>';
 
-function layout(title, path, body, admin = false) {
+function layout(title, path, body, admin = false, includeVerix = false) {
   const script = admin ? adminScript : appScript;
   const logo = admin ? wordmark.replace('href="/"', 'href="/admin"').replace('главная', 'заявки') : wordmark;
   const links = nav.map(([href, label]) => `<a href="${href}"${href === path ? ' aria-current="page"' : ''}>${label}</a>`).join('');
@@ -26,7 +26,7 @@ function layout(title, path, body, admin = false) {
     : `<nav aria-label="Основное меню">${links}</nav><a class="button top-cta" href="/booking">Записаться ${arrow}</a>`}</div></header>
 <main id="content">${body}</main>
 <footer class="footer"><div class="wrap foot-inner">${logo}<p>Студия керамики · Минск</p>${admin ? '' : '<a href="/privacy">Обработка данных</a>'}</div></footer>
-</body></html>`;
+${includeVerix ? `<script src="${verixSdk.path}" data-site-id="${verixSdk.siteId}" data-config-url="${verixSdk.configUrl}" integrity="${verixSdk.integrity}" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>\n` : ''}</body></html>`;
 }
 
 function cards(workshops, headingTag = 'h3') {
@@ -42,7 +42,7 @@ function heading(kicker, title, description) {
   return `<header class="page-heading"><p class="eyebrow">${kicker}</p><h1>${title}</h1>${description ? `<p class="intro">${description}</p>` : ''}</header>`;
 }
 
-export function home(workshops) {
+export function home(workshops, includeVerix = false) {
   return layout('', '/', `
     <section class="hero wrap"><div class="hero-copy"><p class="eyebrow"><span class="rule"></span> Студия керамики · Минск</p>
       <h1>Глина любит<br><em>тишину</em><span class="period">.</span></h1>
@@ -51,7 +51,7 @@ export function home(workshops) {
       <figure class="hero-figure"><img src="/assets/hero.webp" width="1200" height="940" fetchpriority="high" alt="Руки мастера формуют глиняную чашу на гончарном круге"><figcaption><span class="fig-dot"></span> За гончарным кругом</figcaption></figure>
     </section>
     <section class="offer"><div class="wrap"><div class="section-heading"><div><p class="eyebrow"><span class="rule"></span> Для начинающих</p><h2>Мастер-классы</h2></div><a class="text-link" href="/workshops">Все занятия <span aria-hidden="true">→</span></a></div>${cards(workshops)}</div></section>
-    <section class="wrap home-note"><h2>От занятия до обжига</h2><p>В студии есть всё необходимое для занятия. Мастер покажет основные приёмы, поможет с формой и подготовит вашу работу к обжигу.</p></section>`);
+    <section class="wrap home-note"><h2>От занятия до обжига</h2><p>В студии есть всё необходимое для занятия. Мастер покажет основные приёмы, поможет с формой и подготовит вашу работу к обжигу.</p></section>`, false, includeVerix);
 }
 
 export function catalog(workshops) {
@@ -82,11 +82,12 @@ export function booking(workshops, selected, csrf) {
     </form><aside class="booking-aside"><h2>Как это работает</h2><ol><li>Вы выбираете занятие и заполняете форму тестовыми данными.</li><li>После отправки на странице появится номер заявки.</li><li>Администратор сможет подтвердить или отклонить заявку.</li></ol></aside></div></section>`);
 }
 
-export function privacy() {
+export function privacy(includeVerix = false) {
   return layout('Обработка данных', '/privacy', `<section class="wrap page prose">${heading('Информация для посетителей', 'Обработка данных', '')}
     <p>Форма записи сохраняет имя, адрес электронной почты, выбранное занятие, число участников и пожелания, если вы их указали. Эти сведения используются для демонстрации обработки заявок.</p>
     <p>Данные заявки доступны администратору студии после входа. На сайте они публично не отображаются. Для защиты форм используются временные файлы cookie. Для административного входа используется сеансовый файл cookie.</p>
     <p>Ежедневная очистка удаляет из рабочей базы заявки старше 90 дней вместе с историей статусов. Автоматическое резервное копирование в приложении отключено.</p>
+    ${includeVerix ? '<p>На главной странице подключён знак КиберПаспорта. Для загрузки знака браузер обращается к сервису VERIX, которому виден его сетевой адрес. Форма записи, её содержимое и cookie не передаются этому сервису.</p>' : ''}
     <p>«Тихая форма» — учебный проект. Для демонстрации используйте вымышленные контакты.</p></section>`);
 }
 

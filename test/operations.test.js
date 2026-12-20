@@ -12,8 +12,8 @@ import { encryptForRecipient, fingerprint } from '../src/contacts.js';
 import { createConcurrencyLimiter } from '../src/limits.js';
 import { createTrafficMeter } from '../src/monitor.js';
 import { checkPublicPages } from '../deploy/public-check.js';
-import { appScript, stylesheet, assets } from '../src/assets.js';
-import { booking } from '../src/views.js';
+import { appScript, adminScript, stylesheet, assets, scriptPolicy, verixEnabled, verixSdk } from '../src/assets.js';
+import { admin, booking, catalog, home, privacy, studio } from '../src/views.js';
 
 test('request paths have one spelling and administrative subpaths share one boundary', () => {
   for (const path of ['/', '/.well-known/security.txt', '/admin', '/api/workshops', '/assets/style.css']) {
@@ -124,6 +124,28 @@ test('browser forms enable submission only after their required features are ava
   assert.equal(simulate('booking-form', false, false), false);
   assert.equal(simulate('login-form', true, false), false);
   assert.equal(simulate('login-form', true, true), true);
+});
+
+test('VERIX SDK is pinned and restricted to the deployed homepage', () => {
+  const origin = new URL(verixSdk.siteOrigin);
+  assert.equal(verixEnabled({ production: true, origin }), true);
+  assert.equal(verixEnabled({ production: false, origin }), false);
+  assert.equal(verixEnabled({ production: true, origin: new URL('https://studio.example.net') }), false);
+  const page = home([], true);
+  const tag = `<script src="${verixSdk.path}" data-site-id="${verixSdk.siteId}" data-config-url="${verixSdk.configUrl}" integrity="${verixSdk.integrity}" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>`;
+  assert.ok(page.includes(tag + '\n</body>'));
+  for (const other of [home([]), booking([], null, 'test'), admin(null, 'test'), catalog([]), studio()]) {
+    assert.ok(!other.includes(verixSdk.path));
+  }
+  assert.ok(privacy(true).includes('сервису VERIX'));
+  assert.ok(!privacy().includes('сервису VERIX'));
+  const publicPolicy = scriptPolicy(appScript, true);
+  assert.ok(publicPolicy.includes(`script-src '${appScript.integrity}' '${verixSdk.integrity}';`));
+  assert.ok(publicPolicy.includes(`connect-src 'self' ${verixSdk.configUrl};`));
+  for (const policy of [scriptPolicy(appScript), scriptPolicy(adminScript)]) {
+    assert.ok(!policy.includes('weedooo.ru'));
+    assert.ok(!policy.includes(verixSdk.integrity));
+  }
 });
 
 test('logout clears the panel before navigation and tolerates later page lifecycle events', async () => {
