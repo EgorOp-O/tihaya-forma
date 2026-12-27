@@ -25,7 +25,7 @@
     "benchmark:history": "node scripts/benchmark-history.js"
   },
   "dependencies": {
-    "age-encryption": "0.3.1",
+    "age-encryption": "0.4.0",
     "jose": "6.3.1",
     "otpauth": "9.6.0"
   },
